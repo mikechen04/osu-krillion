@@ -1,7 +1,7 @@
 {% extends "admin/base.html" %}
 {% load static %}
 
-{% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | osu!krillion admin{% endblock %}
+{% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | circle!krillion admin{% endblock %}
 
 {% block dark-mode-vars %}
   {{ block.super }}
@@ -13,7 +13,7 @@
 <h1 id="site-name">
   <a href="{% url 'admin:index' %}">
     <img class="admin-logo" src="{% static 'img/logo.png' %}" alt="" width="28" height="28">
-    <span class="brand-osu">osu!</span>krillion admin
+    <span class="brand-osu">circle!</span>krillion admin
   </a>
 </h1>
 <a class="admin-home-link" href="{% url 'staff_home' %}">Staff dashboard</a>

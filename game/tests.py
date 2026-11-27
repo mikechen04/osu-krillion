@@ -513,7 +513,7 @@ class ResultsTests(TestCase):
         self.assertEqual(first["plays"], 4)
         self.assertEqual(first["share"], 80.0)
         self.assertEqual(first["crowd"][0]["text"], "Hidden")
-        self.assertIn("osu!krillion #", data["share"]["text"])
+        self.assertIn("circle!krillion #", data["share"]["text"])
         self.assertGreaterEqual(data["rank"], 1)
         self.assertFalse(data["revealed"])
 
@@ -619,7 +619,7 @@ class LeakTests(TestCase):
         attempt = Attempt.objects.get(user=self.user)
         with at(NEXT_DAY):
             text = services.results_for(attempt)["share"]["text"]
-        self.assertIn(f"osu!krillion #{services.day_number(DAY)}", text)
+        self.assertIn(f"circle!krillion #{services.day_number(DAY)}", text)
         self.assertNotIn("http", text)
         self.assertNotIn("/u/", text)
         for word in ["Hidden", "Taiko", "Silver", "hd"]:
@@ -783,7 +783,7 @@ class SharePageTests(TestCase):
             res = Client().get("/u/Player1/2026-11-07/")
         self.assertEqual(res.status_code, 200)
         html = res.content.decode()
-        self.assertIn(f'property="og:title" content="Player1 scored {score}/300 on osu!krillion"', html)
+        self.assertIn(f'property="og:title" content="Player1 scored {score}/300 on circle!krillion"', html)
         self.assertIn("/u/Player1/2026-11-07/", html)
         for word in ["Hidden", "Taiko", "Silver S"]:
             self.assertNotIn(word, html)

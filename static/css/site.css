@@ -12,7 +12,7 @@
 /* Hallmark · dropped 16:53 · the live countdown ticks between captures */
 /* Hallmark · finish-review: subagent · 5 findings · 4 resolved 1 unresolved · gap: login/suggest empty panel mass */
 
-/* osu!krillion, fan-made. Layout, palette and face follow the osu! web dashboard (violet base hue, banner, centred panel, lowercase nav, Torus), read from osu.ppy.sh's own stylesheet and a reference screenshot. No third-party assets. */
+/* circle!krillion, fan-made. Layout, palette and face follow the osu! web dashboard (violet base hue, banner, centred panel, lowercase nav, Torus), read from osu.ppy.sh's own stylesheet and a reference screenshot. No third-party assets. */
 
 @font-face {
   font-family: "Exo 2";
@@ -965,7 +965,7 @@ table.data th { color: var(--muted); font-size: 0.875rem; font-weight: 600; }
   .lb-row.is-me { outline: 2px solid Highlight; }
 }
 
-/* ---------- osu!krillion: hidden scores, reveal, simplified staff ---------- */
+/* ---------- circle!krillion: hidden scores, reveal, simplified staff ---------- */
 .dot.is-done { background: var(--accent-text); }
 .result__lock { margin: 8px 0 12px; }
 .final__rank { font-size: 1.125rem; font-weight: 600; margin: 0 0 8px; }

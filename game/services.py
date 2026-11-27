@@ -169,7 +169,7 @@ def submit_answer(user, question_id: int, raw) -> tuple[dict, dict]:
 
 
 def day_number(day) -> int:
-    """1-based day index for share text (osu!krillion #N)."""
+    """1-based day index for share text (circle!krillion #N)."""
     return (day - settings.GAME_EPOCH).days + 1
 
 
@@ -178,7 +178,7 @@ def share_text(attempt: Attempt, responses) -> str:
     by_position = {r.position: r.tier for r in responses if r.answered_at}
     row = "".join(tier_info(by_position.get(p, 0)).emoji for p in range(1, settings.QUESTIONS_PER_DAY + 1))
     return (
-        f"osu!krillion #{day_number(attempt.date)}\n"
+        f"circle!krillion #{day_number(attempt.date)}\n"
         f"{attempt.score}\n"
         f"\n"
         f"{row}"

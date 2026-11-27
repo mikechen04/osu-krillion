@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}osu!krillion: daily rare-answer quiz{% endblock %}</title>
+  <title>{% block title %}circle!krillion: daily rare-answer quiz{% endblock %}</title>
   <meta name="description" content="{% block description %}A daily osu! trivia game for the community. Three questions, one attempt, and the rarer your answer, the more it scores.{% endblock %}">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <meta name="theme-color" content="#191617">
   {% block og %}
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="osu!krillion">
-  <meta property="og:title" content="osu!krillion: daily rare-answer quiz">
+  <meta property="og:site_name" content="circle!krillion">
+  <meta property="og:title" content="circle!krillion: daily rare-answer quiz">
   <meta property="og:description" content="Three osu! questions a day. The rarer your answer, the more it scores.">
   <meta property="og:url" content="{{ SITE_URL }}{{ request.path }}">
   <meta name="twitter:card" content="summary">
@@ -26,9 +26,9 @@
 
   <header class="top">
     <div class="shell nav__in">
-      <a class="brand" href="{% url 'home' %}" aria-label="osu!krillion, home">
+      <a class="brand" href="{% url 'home' %}" aria-label="circle!krillion, home">
         <img class="brand__logo" src="{% static 'img/logo.png' %}" alt="" width="36" height="36">
-        <span class="brand__name"><span class="brand__osu">osu!</span>krillion</span>
+        <span class="brand__name"><span class="brand__osu">circle!</span>krillion</span>
       </a>
       {% with current=request.resolver_match.url_name %}
       <nav class="nav__links" aria-label="Main">
@@ -72,7 +72,7 @@
         <a href="{% url 'suggest' %}">Suggest a question</a>
         <a href="{% url 'faq' %}#contact">Contact</a>
       </nav>
-      <p class="serious"><strong>osu!krillion</strong> is an unofficial fan project. It is not affiliated with, endorsed by, or connected to ppy Pty Ltd or osu!. “osu!” is a trademark of its respective owner.</p>
+      <p class="serious"><strong>circle!krillion</strong> is an unofficial fan project. It is not affiliated with, endorsed by, or connected to ppy Pty Ltd or osu!. “osu!” is a trademark of its respective owner.</p>
     </div>
   </footer>
 

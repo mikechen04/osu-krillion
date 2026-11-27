@@ -1,4 +1,4 @@
-# osu!krillion
+# circle!krillion
 
 A daily trivia game for the osu! community. Three open-ended questions a day, one attempt, and the rarer your answer compared with everyone else's, the more it scores. Unofficial fan project, **not affiliated with ppy / osu!**.
 

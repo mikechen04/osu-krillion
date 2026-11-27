@@ -198,7 +198,7 @@ SETTLE_IN_BACKGROUND = not TESTING
 GAME_TIME_ZONE = os.environ.get("GAME_TIME_ZONE", "America/New_York")
 SETTLE_TOKEN = os.environ.get("SETTLE_TOKEN", "")
 SUGGESTIONS_PER_DAY = 3
-# Day #1 in share text ("osu!krillion #1"). Override with GAME_EPOCH=YYYY-MM-DD.
+# Day #1 in share text ("circle!krillion #1"). Override with GAME_EPOCH=YYYY-MM-DD.
 try:
     GAME_EPOCH = date.fromisoformat(os.environ.get("GAME_EPOCH", "2026-11-07"))
 except ValueError:

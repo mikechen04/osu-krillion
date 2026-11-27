@@ -1,16 +1,16 @@
 {% extends "base.html" %}
 {% load trivia %}
-{% block title %}{{ player.display_name }}: {{ attempt.score }}/{{ max_score }} | osu!krillion{% endblock %}
-{% block description %}{{ player.display_name }} scored {{ attempt.score }}/{{ max_score }} on the {{ attempt.date|date:"Y-m-d" }} osu!krillion set.{% endblock %}
+{% block title %}{{ player.display_name }}: {{ attempt.score }}/{{ max_score }} | circle!krillion{% endblock %}
+{% block description %}{{ player.display_name }} scored {{ attempt.score }}/{{ max_score }} on the {{ attempt.date|date:"Y-m-d" }} circle!krillion set.{% endblock %}
 {% block og %}
   <meta name="robots" content="noindex">
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="osu!krillion">
-  <meta property="og:title" content="{{ player.display_name }} scored {{ attempt.score }}/{{ max_score }} on osu!krillion">
+  <meta property="og:site_name" content="circle!krillion">
+  <meta property="og:title" content="{{ player.display_name }} scored {{ attempt.score }}/{{ max_score }} on circle!krillion">
   <meta property="og:description" content="{{ attempt.date|date:'Y-m-d' }} · {{ emoji_row }} · Think you can beat it?">
   <meta property="og:url" content="{{ page_url }}">
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="{{ player.display_name }} scored {{ attempt.score }}/{{ max_score }} on osu!krillion">
+  <meta name="twitter:title" content="{{ player.display_name }} scored {{ attempt.score }}/{{ max_score }} on circle!krillion">
   <meta name="twitter:description" content="{{ attempt.date|date:'Y-m-d' }} · {{ emoji_row }}">
 {% endblock %}
 {% block content %}
@@ -21,7 +21,7 @@
     <div class="usercard__body">
       {% include "partials/avatar.html" with u=player size="lg" %}
       <div class="usercard__name">{{ player.display_name }} {% include "partials/flag.html" with code=player.country_code %}</div>
-      <div class="muted small">osu!krillion on {{ attempt.date|date:"l, F j, Y" }}</div>
+      <div class="muted small">circle!krillion on {{ attempt.date|date:"l, F j, Y" }}</div>
     </div>
   </div>
 

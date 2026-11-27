@@ -194,7 +194,7 @@ def expand_pool(prompt: str, existing: list[dict], want: int = 20) -> list[dict]
 # ---------------------------------------------------------------------------
 
 RARITY_SYSTEM = (
-    "You score a daily osu!krillion question after the day is over. You are given how many players "
+    "You score a daily circle!krillion question after the day is over. You are given how many players "
     "gave each accepted answer. Give each answer a rarity tier from 1 (very common) to 5 (very "
     "rare). The player counts matter most: the more players gave an answer, the more common it "
     "is. Use your own sense of how obscure an answer is only to break close calls. Answers with "

@@ -85,7 +85,7 @@ def admin_login(request, extra_context=None):
 
 
 admin.site.login = admin_login
-admin.site.site_header = "osu!krillion"
-admin.site.site_title = "osu!krillion admin"
+admin.site.site_header = "circle!krillion"
+admin.site.site_title = "circle!krillion admin"
 admin.site.index_title = "Home"
 admin.site.enable_nav_sidebar = False
