@@ -14,4 +14,4 @@ RUN useradd --create-home app && chown -R app /app
 USER app
 
 ENV PORT=8080
-CMD ["./entrypoint.sh"]
+CMD ["sh", "entrypoint.sh"]

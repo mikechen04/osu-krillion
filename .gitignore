@@ -10,3 +10,6 @@ node_modules/
 package.json
 package-lock.json
 *.sqlite3
+.envthingy
+.env.*
+!.env.example
