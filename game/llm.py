@@ -108,7 +108,7 @@ def _extract_json(text: str) -> Any:
     return None
 
 
-def _chat_json(system: str, user: str, *, attempts: int = 3, timeout: int = 45) -> dict | None:
+def _chat_json(system: str, user: str, *, attempts: int = 3, timeout: int = 45, max_tokens: int = 4000) -> dict | None:
     """Ask for a JSON object. Retries, and falls back to a plain call if JSON mode is rejected.
     Returns None when there is no key or nothing usable came back (callers fall back)."""
     if not llm_configured():
@@ -119,17 +119,20 @@ def _chat_json(system: str, user: str, *, attempts: int = 3, timeout: int = 45) 
         body: dict[str, Any] = {
             "model": settings.LLM_MODEL,
             "temperature": 0.2,
-            "max_tokens": 4000,
+            "max_tokens": max_tokens,  # Groq counts this against the per-minute token limit, so keep it modest
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
+        if "gpt-oss" in str(settings.LLM_MODEL):
+            body["reasoning_effort"] = "low"  # less hidden "thinking", so replies are faster and use less quota
         if attempt == 0:  # JSON mode first; some models reject it intermittently, so later tries go without
             body["response_format"] = {"type": "json_object"}
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 429:
+                log.warning("LLM rate limited (HTTP 429)")
                 time.sleep(2 + attempt * 2)
                 continue
             if resp.status_code >= 400:
@@ -169,6 +172,7 @@ def expand_pool(prompt: str, existing: list[dict], want: int = 20) -> list[dict]
     data = _chat_json(
         POOL_SYSTEM,
         f"Question: {prompt}\nAlready accepted: {have}\nGive up to {want} more answers.",
+        max_tokens=2800,
     )
     if not data or not isinstance(data.get("answers"), list):
         return None

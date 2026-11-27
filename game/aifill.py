@@ -16,8 +16,8 @@ from .models import Question
 TARGETS = (100, 300, 1000)
 DEFAULT_TARGET = 100
 MAX_POOL = 1000
-BATCH = 45  # answers asked for per call; the model's reply is limited, so bigger batches get cut off
-SHOWN = 150  # how many existing answers the model is shown (all of them would blow the token limit)
+BATCH = 40  # answers asked for per call; the model's reply is limited, so bigger batches get cut off
+SHOWN = 80  # how many existing answers the model is shown (all of them would blow the token limit)
 STALL_BELOW = 4  # fewer new answers than this in a batch means the topic is used up
 
 
@@ -64,7 +64,7 @@ def step(target: int, retry_full: bool = False) -> dict:
     extra = llm.expand_pool(question.prompt, shown, want=want)
     if extra is None:
         # No answer from the model (busy, or out of quota for this minute). The page waits and tries again.
-        return {"state": "retry", "wait": 20, "question": question.prompt, "size": size, **overview(target, retry_full)}
+        return {"state": "retry", "wait": 25, "question": question.prompt, "size": size, **overview(target, retry_full)}
 
     merged, added = pool.merge_rows(rows, extra)
     if added:
