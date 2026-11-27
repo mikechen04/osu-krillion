@@ -60,7 +60,11 @@
     try { res = await fetch(url, init); } catch (e) { throw new ApiError("Network problem. Check your connection and try again.", 0); }
     let data = null;
     try { data = await res.json(); } catch (e) { /* not JSON */ }
-    if (!res.ok) throw new ApiError((data && data.error && data.error.message) || "Something went wrong.", res.status, data && data.error && data.error.code);
+    if (!res.ok) {
+      const failure = new ApiError((data && data.error && data.error.message) || "Something went wrong.", res.status, data && data.error && data.error.code);
+      if (data && data.error && typeof data.error.seconds_left === "number") failure.secondsLeft = data.error.seconds_left;
+      throw failure;
+    }
     return data;
   }
 
@@ -153,8 +157,9 @@
   function screenQuestion() {
     const cur = state.current;
     const total = state.question_seconds;
-    const deadline = performance.now() + cur.seconds_left * 1000; // monotonic: immune to clock changes
+    let deadline = performance.now() + cur.seconds_left * 1000; // monotonic: immune to clock changes
     let sending = false;
+    let frozenLeft = null; // while an answer is being checked, the clock on screen holds still
 
     const input = h("input", {
       type: "text", id: "answer", name: "answer", maxlength: "100", autocomplete: "off", autocapitalize: "off",
@@ -179,6 +184,8 @@
       sending = true;
       input.readOnly = true;
       submit.disabled = true;
+      frozenLeft = Math.max(0, (deadline - performance.now()) / 1000); // pause the display while it's checked
+      submit.textContent = "Checking…";
       try {
         const data = await api(urls.answer, { question_id: cur.question_id, answer: input.value });
         last = data.result;
@@ -187,7 +194,11 @@
       } catch (err) {
         if (err.status === 409) return reload(cur.question_id); // already answered/not started: trust the server
         if (err.code === "no_match" && (deadline - performance.now()) > 0) {
-          // Not in the pool: the question stays open and the clock keeps running.
+          // Not in the pool: the question stays open. The server tells us how much time it had left when it
+          // got the answer, so the time spent checking isn't taken off the player's clock.
+          if (typeof err.secondsLeft === "number") deadline = performance.now() + err.secondsLeft * 1000;
+          frozenLeft = null;
+          submit.textContent = "Lock it in";
           sending = false;
           input.readOnly = false;
           submit.disabled = false;
@@ -197,6 +208,8 @@
           return;
         }
         if ((deadline - performance.now()) <= 0) return reload(cur.question_id).catch(() => {});
+        frozenLeft = null;
+        submit.textContent = "Lock it in";
         sending = false;
         input.readOnly = false;
         submit.disabled = false;
@@ -210,7 +223,7 @@
 
     let announced = new Set();
     timer = setInterval(() => {
-      const left = Math.max(0, (deadline - performance.now()) / 1000);
+      const left = frozenLeft !== null ? frozenLeft : Math.max(0, (deadline - performance.now()) / 1000);
       num.textContent = String(Math.ceil(left));
       fill.style.width = `${Math.min(100, (left / total) * 100)}%`;
       timerBox.classList.toggle("is-low", left <= 10 && left > 5);

@@ -191,8 +191,12 @@ _ticker_started = False
 
 
 def tick() -> list:
-    """One check: score every finished day that still has unscored players. Never raises."""
+    """One check: score every finished day that still has unscored players, and make sure today has its
+    questions (picking random waiting ones if nothing was approved). Never raises."""
     try:
+        from . import scheduling
+
+        scheduling.ensure_day(clock.today(), allow_random=True)
         return settle_all() if unsettled_days() else []
     except Exception:
         log.exception("Scheduled settlement failed")

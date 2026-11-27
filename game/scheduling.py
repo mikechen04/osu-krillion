@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Count
 
 from . import clock
 from .models import Question
@@ -21,8 +22,31 @@ def free_positions(day: date) -> list[int]:
     return [p for p in range(1, settings.QUESTIONS_PER_DAY + 1) if p not in used]
 
 
-def ensure_day(day: date) -> int:
-    """Fill empty slots on `day` from the approved queue. Returns how many were placed."""
+RANDOM_NOTE = "Picked at random: nothing was approved for this day."
+
+
+def _place(question: Question, day: date, position: int, *, approve: bool = False) -> bool:
+    try:
+        with transaction.atomic():
+            question.date, question.position = day, position
+            fields = ["date", "position"]
+            if approve:
+                question.status = Question.Status.APPROVED
+                question.notes = (question.notes + "\n" + RANDOM_NOTE).strip()
+                fields += ["status", "notes"]
+            question.save(update_fields=fields)
+        return True
+    except IntegrityError:  # another request took that slot first
+        question.date = question.position = None
+        return False
+
+
+def ensure_day(day: date, *, allow_random: bool = False) -> int:
+    """Fill empty slots on `day` from the approved queue. Returns how many were placed.
+
+    With allow_random (used only for the day that is actually being played): if the approved queue runs out,
+    the rest of the slots are filled with random questions that are still waiting for review (and have a big
+    enough pool), which count as approved from then on. So the game never has an empty day."""
     free = free_positions(day)
     if not free:
         return 0
@@ -32,16 +56,27 @@ def ensure_day(day: date) -> int:
             break
         if question.answers.count() < MIN_POOL:
             continue
-        try:
-            with transaction.atomic():
-                question.date, question.position = day, free[0]
-                question.save(update_fields=["date", "position"])
-        except IntegrityError:  # another request took that slot first
-            question.date = question.position = None
+        if not _place(question, day, free[0]):
             free = free_positions(day)
             continue
         free.pop(0)
         placed += 1
+    if free and allow_random:
+        waiting = (
+            Question.objects.filter(status=Question.Status.PENDING, date__isnull=True)
+            .exclude(source="player")  # unreviewed player submissions are never auto-published
+            .annotate(n=Count("answers"))
+            .filter(n__gte=MIN_POOL)
+            .order_by("?")
+        )
+        for question in waiting:
+            if not free:
+                break
+            if _place(question, day, free[0], approve=True):
+                free.pop(0)
+                placed += 1
+            else:
+                free = free_positions(day)
     return placed
 
 

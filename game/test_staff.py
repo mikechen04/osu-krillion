@@ -405,3 +405,90 @@ class QuestionBankTests(TestCase):
         self.assertEqual(Question.objects.count(), len(QUESTIONS))
         for q in Question.objects.all():
             self.assertGreaterEqual(q.answers.count(), scheduling.MIN_POOL)
+
+
+@override_settings(RATELIMIT_ENABLED=False, LLM_API_KEY="k")
+class AiFillTests(TestCase):
+    def setUp(self):
+        from . import aifill
+
+        self.aifill = aifill
+        self.admin = make_user(60)
+        roles.set_role(self.admin, roles.ROLE_ADMIN)
+        self.client = Client()
+        self.client.force_login(self.admin)
+        self.q = Question.objects.create(prompt="Name a mapper", status=Question.Status.APPROVED)
+        for i in range(3):
+            AcceptedAnswer.objects.create(question=self.q, text=f"seed {i}")
+
+    def step(self, **payload):
+        return self.client.post("/staff/ai-fill/", json.dumps(payload), content_type="application/json")
+
+    def test_a_batch_adds_new_answers_and_never_removes(self):
+        extra = [{"text": f"new {i}", "aliases": []} for i in range(20)] + [{"text": "seed 0", "aliases": ["zero"]}]
+        with mock.patch("game.llm.expand_pool", return_value=extra):
+            data = self.step(target=100).json()
+        self.assertEqual(data["state"], "working")
+        self.assertEqual(data["added"], 20)
+        self.assertEqual(self.q.answers.count(), 23)
+        self.assertIn("zero", self.q.answers.get(text="seed 0").aliases)
+        self.assertFalse(Question.objects.get(pk=self.q.pk).ai_full)
+
+    def test_new_answers_are_matchable(self):
+        with mock.patch("game.llm.expand_pool", return_value=[{"text": "Cookiezi Fan", "aliases": []}]):
+            self.step(target=100)
+        self.assertIn("cookiezifan", self.q.answers.get(text="Cookiezi Fan").match_keys)
+
+    def test_a_dry_topic_is_marked_full_and_skipped(self):
+        with mock.patch("game.llm.expand_pool", return_value=[{"text": "one more", "aliases": []}]):
+            data = self.step(target=100).json()
+        self.assertTrue(data["used_up"])
+        self.assertTrue(Question.objects.get(pk=self.q.pk).ai_full)
+        with mock.patch("game.llm.expand_pool") as ask:
+            self.assertEqual(self.step(target=100).json()["state"], "done")
+            ask.assert_not_called()
+        with mock.patch("game.llm.expand_pool", return_value=[]) as ask:
+            self.step(target=100, retry_full=True)
+            ask.assert_called_once()
+
+    def test_no_answer_from_the_ai_asks_the_page_to_wait(self):
+        with mock.patch("game.llm.expand_pool", return_value=None):
+            data = self.step(target=100).json()
+        self.assertEqual(data["state"], "retry")
+        self.assertEqual(self.q.answers.count(), 3)
+
+    def test_only_unplayed_approved_questions_are_filled(self):
+        from .tests import DAY
+
+        Question.objects.create(prompt="pending", status=Question.Status.PENDING)
+        Question.objects.filter(pk=self.q.pk).update(date=DAY)  # played long ago (today is 2026)
+        with mock.patch("game.llm.expand_pool") as ask:
+            self.assertEqual(self.step(target=100).json()["state"], "done")
+            ask.assert_not_called()
+
+    def test_a_question_at_the_target_is_done(self):
+        AcceptedAnswer.objects.bulk_create(
+            AcceptedAnswer(question=self.q, text=f"bulk {i}", match_keys=[f"bulk{i}"]) for i in range(100)
+        )
+        self.assertEqual(self.aifill.overview(100)["todo"], 0)
+        self.assertEqual(self.aifill.overview(300)["todo"], 1)
+
+    def test_bad_target_falls_back_to_100(self):
+        self.assertEqual(self.aifill.clean_target("5"), 100)
+        self.assertEqual(self.aifill.clean_target("1000"), 1000)
+        self.assertEqual(self.aifill.clean_target(None), 100)
+
+    def test_only_admins_can_use_it(self):
+        mod = make_user(61)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        client = Client()
+        client.force_login(mod)
+        self.assertNotEqual(client.post("/staff/ai-fill/", "{}", content_type="application/json").status_code, 200)
+        self.assertNotEqual(Client().post("/staff/ai-fill/", "{}", content_type="application/json").status_code, 200)
+
+    def test_button_is_on_the_staff_page(self):
+        self.assertIn("Add answers with AI", self.client.get("/staff/").content.decode())
+
+    def test_get_gives_the_count_for_a_target(self):
+        data = self.client.get("/staff/ai-fill/?target=300").json()
+        self.assertEqual((data["total"], data["todo"], data["target"]), (1, 1, 300))

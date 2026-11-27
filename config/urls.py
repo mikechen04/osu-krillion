@@ -60,6 +60,7 @@ urlpatterns = [
     path("staff/questions/<int:pk>/", staff.staff_question_edit, name="staff_question_edit"),
     path("staff/questions/<int:pk>/decide/", staff.staff_decide, name="staff_decide"),
     path("staff/settle/", staff.staff_settle, name="staff_settle"),
+    path("staff/ai-fill/", staff.staff_ai_fill_step, name="staff_ai_fill"),
     path("staff/ai-answers/", staff.staff_ai_answers, name="staff_ai_answers"),
     path("staff/team/", staff.staff_team, name="staff_team"),
     path("staff/team/role/", staff.staff_set_role, name="staff_set_role"),    path(settings.ADMIN_URL, admin.site.urls),

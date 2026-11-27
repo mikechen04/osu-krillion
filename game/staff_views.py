@@ -17,7 +17,7 @@ from django.views.decorators.http import require_http_methods, require_POST
 from accounts import roles
 from game.models import Attempt, DayResult, Question
 
-from . import clock, llm, pool, scheduling, settlement, submissions
+from . import aifill, clock, llm, pool, scheduling, settlement, submissions
 from .staff_forms import QuestionForm
 
 User = get_user_model()
@@ -183,6 +183,8 @@ def staff_home(request):
             days_covered=scheduling.days_covered(),
             results=list(DayResult.objects.all()[:5]),
             score_days=_score_days() if roles.is_admin(request.user) else [],
+            fill=aifill.overview(aifill.DEFAULT_TARGET) if roles.is_admin(request.user) else None,
+            fill_targets=aifill.TARGETS,
             llm_ready=llm.llm_configured(),
         ),
     )
@@ -390,3 +392,19 @@ def staff_settle(request):
         else:
             messages.warning(request, f"{head} without the AI because it didn't answer. You can press the button again to retry.{tail}")
     return redirect("staff_home")
+
+
+@_admin_required
+@require_http_methods(["GET", "POST"])
+def staff_ai_fill_step(request):
+    """JSON. GET: how many approved questions are below a target. POST: one batch of AI answers for one
+    approved question (the page calls this repeatedly)."""
+    if request.method == "GET":
+        return JsonResponse(aifill.overview(aifill.clean_target(request.GET.get("target"))))
+    try:
+        payload = json.loads(request.body.decode() or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"error": "That request wasn't valid."}, status=400)
+    if not llm.llm_configured():
+        return JsonResponse({"error": "No AI key is set up on the server."}, status=503)
+    return JsonResponse(aifill.step(payload.get("target"), bool(payload.get("retry_full"))))

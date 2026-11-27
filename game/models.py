@@ -28,6 +28,9 @@ class Question(models.Model):
 
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.APPROVED, db_index=True)
     source = models.CharField(max_length=12, blank=True, help_text="staff, player or generated. Internal.")
+    ai_full = models.BooleanField(
+        default=False, editable=False, help_text="The AI has run out of new answers to add to this question's pool."
+    )
     submitted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
     )
@@ -92,9 +95,12 @@ class AcceptedAnswer(models.Model):
     def alias_list(self) -> list[str]:
         return [line.strip() for line in self.aliases.splitlines() if line.strip()]
 
-    def save(self, *args, **kwargs):
+    def refresh_keys(self) -> None:
         keys = {compact(t) for t in [self.text, *self.alias_list()]}
         self.match_keys = sorted(k for k in keys if k)
+
+    def save(self, *args, **kwargs):
+        self.refresh_keys()
         super().save(*args, **kwargs)
 
 

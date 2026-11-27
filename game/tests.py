@@ -816,9 +816,43 @@ class SchedulingTests(TestCase):
         self.approved("denied", status=Question.Status.REJECTED)
         self.approved("tiny", answers=2)
         self.approved("ok1")
+        scheduling.ensure_day(DAY)  # the plain queue only: one usable question
+        self.assertEqual(list(Question.objects.filter(date=DAY).values_list("prompt", flat=True)), ["ok1"])
+        self.assertEqual(Question.objects.get(prompt="pending").status, Question.Status.PENDING)
+        self.assertEqual(Question.objects.get(prompt="denied").status, Question.Status.REJECTED)
+
+    def test_with_nothing_approved_three_random_waiting_questions_are_used(self):
+        for i in range(5):
+            self.approved(f"wait{i}", status=Question.Status.PENDING)
+        self.approved("tiny", answers=2, status=Question.Status.PENDING)
+        self.approved("denied", status=Question.Status.REJECTED)
         with at(T0):
-            self.assertIsNone(services.todays_questions(DAY))  # only one usable question
-        self.assertEqual(Question.objects.filter(date=DAY).count(), 1)
+            self.assertIsNotNone(services.todays_questions(DAY))
+        picked = Question.objects.filter(date=DAY)
+        self.assertEqual(picked.count(), 3)
+        for q in picked:
+            self.assertEqual(q.status, Question.Status.APPROVED)
+            self.assertTrue(q.prompt.startswith("wait"))
+            self.assertIn("at random", q.notes)
+
+    def test_approved_questions_come_first_and_random_only_fills_the_gap(self):
+        mine = self.approved("mine")
+        for i in range(4):
+            self.approved(f"wait{i}", status=Question.Status.PENDING)
+        with at(T0):
+            services.todays_questions(DAY)
+        placed = Question.objects.filter(date=DAY).order_by("position")
+        self.assertEqual(placed.count(), 3)
+        self.assertEqual(placed[0].pk, mine.pk)
+        self.assertEqual(Question.objects.filter(status=Question.Status.PENDING).count(), 2)
+
+    def test_player_submissions_are_never_picked_at_random(self):
+        for i in range(4):
+            q = self.approved(f"p{i}", status=Question.Status.PENDING)
+            Question.objects.filter(pk=q.pk).update(source="player")
+        with at(T0):
+            self.assertIsNone(services.todays_questions(DAY))
+        self.assertEqual(Question.objects.filter(date=DAY).count(), 0)
 
     def test_a_filled_day_keeps_its_questions(self):
         for i in range(6):

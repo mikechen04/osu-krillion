@@ -127,3 +127,24 @@ def save_pool(question: Question, rows: list[dict]) -> int:
             continue  # players already gave it; keep it so their results stay intact
         answer.delete()
     return question.answers.count()
+
+
+@transaction.atomic
+def add_rows(question: Question, rows: list[dict]) -> int:
+    """Like save_pool but only ever adds (new answers in one bulk insert, new spellings on old ones).
+    Used by the AI filler, which can add dozens of answers at a time. Returns how many answers were created."""
+    existing = {compact(a.text): a for a in question.answers.all()}
+    fresh = []
+    for row in rows:
+        key = compact(row["text"])
+        aliases = "\n".join(row.get("aliases") or [])
+        answer = existing.get(key)
+        if answer is None:
+            item = AcceptedAnswer(question=question, text=row["text"], aliases=aliases)
+            item.refresh_keys()
+            fresh.append(item)
+        elif answer.aliases != aliases:
+            answer.aliases = aliases
+            answer.save()
+    AcceptedAnswer.objects.bulk_create(fresh)
+    return len(fresh)

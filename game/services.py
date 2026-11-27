@@ -34,7 +34,7 @@ def todays_questions(day):
     """The day's full set, or None if there aren't enough approved questions to fill it.
     Gaps are filled automatically from the approved queue."""
     n = settings.QUESTIONS_PER_DAY
-    scheduling.ensure_day(day)
+    scheduling.ensure_day(day, allow_random=True)
     questions = list(Question.objects.filter(date=day, status=Question.Status.APPROVED).order_by("position"))
     if [q.position for q in questions] != list(range(1, n + 1)):
         return None
