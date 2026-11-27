@@ -88,5 +88,26 @@
     <p class="staff-empty">{% if show == "pending" %}Nothing to review right now.{% elif show == "approved" %}No approved questions yet.{% else %}Nothing denied.{% endif %}</p>
     {% endif %}
   </section>
+  {% if fill and show == "approved" %}
+  <section class="staff-card">
+    <header class="staff-card__head"><h2>Add answers with AI</h2></header>
+    <p class="staff-hint">Asks the AI to add more accepted answers (and spellings) to every approved question that hasn't been played yet. It only ever adds, never removes. It works a batch at a time while this page is open, and you can stop and carry on later. Some questions simply don't have that many real answers, so it stops on its own when it runs out.</p>
+    <div class="staff-fill" data-fill data-url="{% url 'staff_ai_fill' %}" data-token="{{ csrf_token }}">
+      <label for="fill-target">Aim for about</label>
+      <select id="fill-target" data-fill-target>
+        {% for n in fill_targets %}<option value="{{ n }}"{% if n == fill.target %} selected{% endif %}>{{ n }} answers each</option>{% endfor %}
+      </select>
+      <label class="staff-check"><input type="checkbox" data-fill-retry> Also retry questions the AI ran out of ideas for</label>
+      <p class="staff-fill__summary" data-fill-summary>{{ fill.below }} of {{ fill.total }} approved question{{ fill.total|pluralize }} have fewer than {{ fill.target }} answers.{% if fill.stuck %} The AI has run out of new ideas for {{ fill.stuck }} of them.{% endif %}</p>
+      <div class="staff-score__buttons">
+        <button class="btn btn--pink btn--sm" type="button" data-fill-start{% if not llm_ready %} disabled{% endif %}>Add answers with AI</button>
+        <button class="btn btn--ghost btn--sm" type="button" data-fill-stop hidden>Stop</button>
+      </div>
+      <p class="staff-fill__status" data-fill-status role="status"{% if llm_ready %} hidden{% endif %}>{% if not llm_ready %}No AI key is set up on the server.{% endif %}</p>
+    </div>
+  </section>
+  {% endif %}
+
 </div>
 {% endblock %}
+{% block scripts %}{% if fill and show == "approved" %}<script src="{% static 'js/staff_aifill.js' %}" defer></script>{% endif %}{% endblock %}

@@ -39,12 +39,12 @@ Only the owner (osu! id `9632648`, "soft kitten"; override with `OWNER_OSU_IDS`)
 
 ## How scoring works
 
-- Players never see their score while playing. Each answer is snapped to the closest answer in the pool; anything too far-fetched is rejected (up to `MAX_REJECTS` tries while the 25 s clock keeps running).
+- Players never see their score while playing. Each answer is snapped to the closest answer in the pool; anything too far-fetched is rejected (up to `MAX_REJECTS` tries while the 45 s clock keeps running (it holds still while an answer is being checked)).
 - When the day ends (12 am Eastern = 9 pm Pacific, set by `GAME_TIME_ZONE`) it is **settled** (`game/settlement.py`): answers are counted across all players, rarity tiers are worked out from how common each answer was, and an LLM pass (Groq via `LLM_*`) may nudge a tier by one step (falls back to plain rules without a key). Tiers and points: `game/tiers.py` (Miss 0 · Osu Chud 10 · Average Player 30 · Mechanically Gifted 60 · Genetics Abuser 85 · Gay 100). Max 300/day.
 - Players then step through a question-by-question reveal on `/results/` (the avatar climbs for each question).
 - Settling starts on its own at that moment (a once-a-minute check inside the server, plus the first visit afterwards), and can also be triggered explicitly: `python manage.py settle_day [--date YYYY-MM-DD] [--force] [--no-llm]`, or a scheduler hitting `/internal/settle/` with `Authorization: Bearer <SETTLE_TOKEN>` (set `SETTLE_TOKEN` in the environment).
 - Matching (`game/matching.py`): case, accents, punctuation and spaces are ignored; aliases match; typos and near-misses snap to the closest answer; ties or weak matches are rejected.
-- Timer: the server stamps `served_at` when a question is started and only accepts answers up to 25 s + 1.5 s network grace. Answers lock with a compare-and-set update, so replays and double submits are rejected.
+- Timer: the server stamps `served_at` when a question is started and only accepts answers up to 45 s + 1.5 s network grace. Answers lock with a compare-and-set update, so replays and double submits are rejected.
 - Leaderboards count settled days. Players can hide themselves in account settings.
 ## Deploy (Cloud Run example)
 

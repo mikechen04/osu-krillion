@@ -2,6 +2,7 @@
 hand (it is worked out after each day from what players answer). Only the owner manages moderators."""
 
 import json
+from datetime import timedelta
 from functools import wraps
 
 from django.contrib import messages
@@ -188,6 +189,8 @@ def staff_home(request):
             days_covered=scheduling.days_covered(),
             results=list(DayResult.objects.all()[:5]),
             llm_ready=llm.llm_configured(),
+            fill=aifill.overview(aifill.DEFAULT_TARGET) if show == "approved" and roles.is_admin(request.user) else None,
+            fill_targets=aifill.TARGETS,
         ),
     )
 
@@ -374,9 +377,7 @@ def staff_admin(request):
             tab="admin",
             results=list(DayResult.objects.all()[:5]),
             score_days=_score_days(),
-            fill=aifill.overview(aifill.DEFAULT_TARGET),
-            fill_targets=aifill.TARGETS,
-            llm_ready=llm.llm_configured(),
+            reset_days=[clock.today() - timedelta(days=n) for n in range(3)],
         ),
     )
 
@@ -455,3 +456,33 @@ def staff_answer_suggestion(request, pk: int):
         pending.update(status=AnswerSuggestion.Status.DISMISSED)
         messages.success(request, "Dismissed.")
     return redirect("staff_question_edit", pk=pk)
+
+
+@_admin_required
+@require_POST
+def staff_reset_day(request):
+    """Wipe one player's attempt for a day so they can play it again (for testing, or to fix a mess)."""
+    from datetime import date as date_cls
+
+    name = request.POST.get("player", "").strip()
+    try:
+        day = date_cls.fromisoformat(request.POST.get("day", ""))
+    except ValueError:
+        messages.error(request, "Pick a day first.")
+        return redirect("staff_admin")
+    User = get_user_model()
+    user = (
+        User.objects.filter(osu_username__iexact=name).first() or User.objects.filter(username__iexact=name).first()
+        if name
+        else None
+    )
+    if user is None:
+        messages.error(request, f"No player called “{name}”." if name else "Type the player's osu! name.")
+        return redirect("staff_admin")
+    deleted, _ = Attempt.objects.filter(user=user, date=day).delete()
+    when = day.strftime("%b %d").replace(" 0", " ")
+    if deleted:
+        messages.success(request, f"{user.display_name}'s {when} game was cleared. They can play it again now.")
+    else:
+        messages.warning(request, f"{user.display_name} hasn't played on {when}, so there was nothing to clear.")
+    return redirect("staff_admin")

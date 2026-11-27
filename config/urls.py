@@ -62,6 +62,7 @@ urlpatterns = [
     path("staff/questions/<int:pk>/decide/", staff.staff_decide, name="staff_decide"),
     path("staff/admin/", staff.staff_admin, name="staff_admin"),
     path("staff/questions/<int:pk>/suggestions/", staff.staff_answer_suggestion, name="staff_answer_suggestion"),
+    path("staff/reset-day/", staff.staff_reset_day, name="staff_reset_day"),
     path("staff/settle/", staff.staff_settle, name="staff_settle"),
     path("staff/ai-fill/", staff.staff_ai_fill_step, name="staff_ai_fill"),
     path("staff/ai-answers/", staff.staff_ai_answers, name="staff_ai_answers"),

@@ -512,8 +512,14 @@ class AiFillTests(TestCase):
         self.assertNotEqual(Client().post("/staff/ai-fill/", "{}", content_type="application/json").status_code, 200)
 
     def test_button_is_on_the_staff_page(self):
-        self.assertIn("Add answers with AI", self.client.get("/staff/admin/").content.decode())
+        self.assertIn("Add answers with AI", self.client.get("/staff/?show=approved").content.decode())
         self.assertNotIn("Add answers with AI", self.client.get("/staff/").content.decode())
+        self.assertNotIn("Add answers with AI", self.client.get("/staff/admin/").content.decode())
+        mod = make_user(62)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        c = Client()
+        c.force_login(mod)
+        self.assertNotIn("Add answers with AI", c.get("/staff/?show=approved").content.decode())
 
     def test_get_gives_the_count_for_a_target(self):
         data = self.client.get("/staff/ai-fill/?target=300").json()
@@ -613,3 +619,54 @@ class AnswerSuggestionTests(TestCase):
         c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "dismiss"})
         self.assertEqual(AnswerSuggestion.objects.get().status, "dismissed")
         self.assertEqual(self.q.answers.count(), before)
+
+
+@override_settings(RATELIMIT_ENABLED=False)
+class ResetDayTests(TestCase):
+    def setUp(self):
+        from .tests import play_all
+
+        make_set()
+        self.player = make_user(80)
+        User = type(self.player)
+        User.objects.filter(pk=self.player.pk).update(osu_username="soft kitten")
+        with at(T0):
+            play_all(self.player, ["hd", "taiko", "SH"])
+        self.other = make_user(81)
+        with at(T0):
+            play_all(self.other, ["hd", "taiko", "SH"])
+        self.admin = make_user(82)
+        roles.set_role(self.admin, roles.ROLE_ADMIN)
+        self.client = Client()
+        self.client.force_login(self.admin)
+
+    def reset(self, name="Soft Kitten", client=None):
+        with at(T0 + timedelta(hours=1)):
+            return (client or self.client).post("/staff/reset-day/", {"player": name, "day": DAY.isoformat()})
+
+    def test_clears_only_that_players_day_and_lets_them_play_again(self):
+        self.assertEqual(self.reset().status_code, 302)
+        self.assertFalse(Attempt.objects.filter(user=self.player, date=DAY).exists())
+        self.assertTrue(Attempt.objects.filter(user=self.other, date=DAY).exists())
+        self.assertEqual(Response.objects.filter(attempt__user=self.player).count(), 0)
+        from .tests import play_all
+
+        with at(T0 + timedelta(hours=2)):
+            play_all(self.player, ["hd", "taiko", "SH"], start=T0 + timedelta(hours=2))
+        self.assertTrue(Attempt.objects.filter(user=self.player, date=DAY).exists())
+
+    def test_unknown_player_changes_nothing(self):
+        self.reset("nobody at all")
+        self.assertEqual(Attempt.objects.count(), 2)
+
+    def test_only_admins(self):
+        mod = make_user(83)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        c = Client()
+        c.force_login(mod)
+        self.reset(client=c)
+        self.assertEqual(Attempt.objects.count(), 2)
+
+    def test_card_is_on_the_admin_page_only(self):
+        self.assertIn("Reset a player", self.client.get("/staff/admin/").content.decode())
+        self.assertNotIn("Reset a player", self.client.get("/staff/").content.decode())

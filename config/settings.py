@@ -187,7 +187,7 @@ DEV_LOGIN = DEBUG and env_bool("DEV_LOGIN", True)
 
 # --- Game rules ----------------------------------------------------------------
 QUESTIONS_PER_DAY = 3
-QUESTION_SECONDS = 25
+QUESTION_SECONDS = 45
 ANSWER_GRACE_SECONDS = 1.5  # network slack; the server clock is the only clock that counts
 MAX_REJECTS = 5  # answers turned away as "not in the pool" before the question is closed as a miss
 # Scores are hidden while you play. When the day ends (12 am Eastern / 9 pm Pacific) the finished day is scored from what everyone

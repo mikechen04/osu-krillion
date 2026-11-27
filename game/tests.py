@@ -225,17 +225,17 @@ class GameFlowTests(TestCase):
         with at(T0):
             state = services.start_next(self.user)
         qid = state["current"]["question_id"]
-        # 26.0s later: inside 25s + 1.5s grace -> counts.
-        with at(T0 + timedelta(seconds=26)):
+        # 46.0s later: inside 45s + 1.5s grace -> counts.
+        with at(T0 + timedelta(seconds=46)):
             _, result = services.submit_answer(self.user, qid, "hidden")
         self.assertEqual(result["matched"], "Hidden")
         self.assertFalse(result["timed_out"])
 
-        with at(T0 + timedelta(seconds=40)):
+        with at(T0 + timedelta(seconds=60)):
             state = services.start_next(self.user)
         qid2 = state["current"]["question_id"]
-        # 27s later: too late. Correct answer, still a miss.
-        with at(T0 + timedelta(seconds=40 + 27)):
+        # 47s later: too late. Correct answer, still a miss.
+        with at(T0 + timedelta(seconds=60 + 47)):
             _, result = services.submit_answer(self.user, qid2, "taiko")
         self.assertTrue(result["timed_out"])
         self.assertIsNone(result["matched"])
@@ -247,8 +247,21 @@ class GameFlowTests(TestCase):
         with at(T0 + timedelta(seconds=10)):
             state = services.start_next(self.user)  # e.g. page reload hits "next" again
             self.assertEqual(state["current"]["position"], 1)
-            self.assertAlmostEqual(state["current"]["seconds_left"], 15, delta=0.1)
+            self.assertAlmostEqual(state["current"]["seconds_left"], 35, delta=0.1)
         self.assertEqual(Response.objects.count(), 1)
+
+    def test_checking_an_answer_does_not_cost_the_player_time(self):
+        with at(T0):
+            qid = services.start_next(self.user)["current"]["question_id"]
+        ticks = iter([T0 + timedelta(seconds=10), T0 + timedelta(seconds=12), T0 + timedelta(seconds=12)])
+        with mock.patch("game.services.clock.now", side_effect=lambda *a: next(ticks)):
+            with self.assertRaises(services.GameError) as caught:
+                services.submit_answer(self.user, qid, "zzzzzz not an answer")
+        # The check took 2s. The player still has the 35s that were left when they pressed the button.
+        self.assertAlmostEqual(caught.exception.extra["seconds_left"], 35, delta=0.1)
+        with at(T0 + timedelta(seconds=12)):
+            state = services.get_state(self.user)
+        self.assertAlmostEqual(state["current"]["seconds_left"], 35, delta=0.1)
 
     def test_abandoned_question_times_out_when_looked_at(self):
         with at(T0):

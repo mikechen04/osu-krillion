@@ -142,7 +142,11 @@ def submit_answer(user, question_id: int, raw) -> tuple[dict, dict]:
                 if used >= settings.MAX_REJECTS:
                     _close(response, answered_at=now, raw=raw, normalized=normalized)
                 else:
-                    left = max(0.0, (_deadline(response) - now).total_seconds())
+                    # The clock held still while we checked: push the start forward by however long that took,
+                    # so the player gets back exactly the time the check used.
+                    spent = max(timedelta(0), clock.now() - now)
+                    Response.objects.filter(pk=response.pk).update(served_at=F("served_at") + spent)
+                    left = max(0.0, (_deadline(response) + spent - clock.now()).total_seconds())
                     rejected = (settings.MAX_REJECTS - used, round(left, 2))
             elif not _close(response, answered_at=now, raw=raw, normalized=normalized, matched=matched):
                 raise GameError("already_answered", "You've already answered this question.", 409)
