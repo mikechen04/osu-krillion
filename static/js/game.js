@@ -281,7 +281,9 @@
         try {
           const out = await api(urls.suggest, { question_id: a.question_id, text });
           input.value = "";
-          note.textContent = out.repeat ? "You already sent that one." : out.left > 0 ? "Thanks! Sent to the team to review. You can send another." : "Thanks! Sent to the team to review.";
+          note.textContent = out.repeat ? "You already sent that one."
+            : out.added ? (out.left > 0 ? "Added! It counts as an answer for this question now. You can add another." : "Added! It counts as an answer for this question now.")
+            : "Thanks! The team will take a look.";
         } catch (err) {
           note.textContent = err.message;
         }
@@ -290,8 +292,8 @@
       return h("li", null, h("p", { class: "suggest-q" }, a.prompt), form, note);
     });
     return h("details", { class: "suggest-box" },
-      h("summary", null, "Think we missed an answer? Suggest one"),
-      h("p", { class: "muted small" }, "If an answer you tried should have counted, tell us. The team reviews every suggestion. It won’t change anyone’s score for today."),
+      h("summary", null, "Think we missed an answer? Add one"),
+      h("p", { class: "muted small" }, "If an answer should have counted, add it. It goes straight into this question’s answers for anyone still playing it, and the team can remove anything that doesn’t belong. It won’t change scores that are already worked out."),
       h("ul", { class: "suggest-list" }, rows));
   }
 

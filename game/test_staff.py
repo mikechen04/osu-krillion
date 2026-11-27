@@ -535,7 +535,7 @@ class AnswerSuggestionTests(TestCase):
         self.player = make_user(70)
         with at(T0):
             play_all(self.player, ["hd", "taiko", "SH"])
-        self.q = Response.objects.filter(attempt__user=self.player).first().question
+        self.q = Response.objects.filter(attempt__user=self.player).order_by("position").first().question
         self.client = Client()
         self.client.force_login(self.player)
 
@@ -547,17 +547,34 @@ class AnswerSuggestionTests(TestCase):
                 content_type="application/json",
             )
 
-    def test_a_finished_player_can_suggest_an_answer(self):
+    def test_a_suggestion_goes_straight_into_the_pool(self):
         res = self.send("Totally New Answer")
         self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["added"])
         s = AnswerSuggestion.objects.get()
-        self.assertEqual((s.user, s.question, s.status), (self.player, self.q, "pending"))
+        self.assertEqual((s.user, s.question, s.status), (self.player, self.q, "added"))
+        self.assertTrue(self.q.answers.filter(text="Totally New Answer").exists())
 
-    def test_answers_already_accepted_are_turned_down(self):
+    def test_the_new_answer_works_for_someone_still_playing(self):
+        from . import services
+
+        self.send("Totally New Answer")
+        late = make_user(75)
+        with at(T0 + timedelta(minutes=6)):
+            state = services.start_next(late)
+        qid = state["current"]["question_id"]
+        self.assertEqual(qid, self.q.pk)  # everyone starts on question 1
+        with at(T0 + timedelta(minutes=6, seconds=5)):
+            _, result = services.submit_answer(late, qid, "totally new answer")
+        self.assertEqual(result["matched"], "Totally New Answer")
+
+    def test_answers_already_accepted_or_a_typo_of_one_are_turned_down(self):
         existing = self.q.answers.first().text
-        res = self.send(existing)
-        self.assertEqual(res.status_code, 409)
+        before = self.q.answers.count()
+        for attempt in (existing, existing.upper()):
+            self.assertEqual(self.send(attempt).status_code, 409)
         self.assertEqual(AnswerSuggestion.objects.count(), 0)
+        self.assertEqual(self.q.answers.count(), before)
 
     def test_same_suggestion_twice_counts_once(self):
         self.send("Brand New")
@@ -565,9 +582,18 @@ class AnswerSuggestionTests(TestCase):
         self.assertEqual(AnswerSuggestion.objects.count(), 1)
 
     def test_five_per_question(self):
-        for i in range(5):
-            self.assertEqual(self.send(f"idea number {i}").status_code, 200)
-        self.assertEqual(self.send("idea number 6").status_code, 429)
+        for word in ("zebra", "quartz", "mango", "violin", "jupiter"):
+            self.assertEqual(self.send(f"{word} {word[::-1]}").status_code, 200)
+        self.assertEqual(self.send("yet another unrelated thing").status_code, 429)
+
+    def test_past_the_cap_suggestions_wait_for_staff(self):
+        from . import services
+
+        with mock.patch.object(services, "PLAYER_ADDED_CAP", 0):
+            res = self.send("Waiting Answer")
+        self.assertFalse(res.json()["added"])
+        self.assertEqual(AnswerSuggestion.objects.get().status, "pending")
+        self.assertFalse(self.q.answers.filter(text="Waiting Answer").exists())
 
     def test_empty_and_overlong_are_rejected(self):
         self.assertEqual(self.send("   ").status_code, 400)
@@ -590,34 +616,47 @@ class AnswerSuggestionTests(TestCase):
     def test_must_be_signed_in(self):
         self.assertEqual(self.send("anything", client=Client()).status_code, 401)
 
-    def test_staff_can_add_a_suggestion_to_the_pool(self):
-        self.send("Brand New")
-        mod = make_user(72)
+    def mod_client(self, n):
+        mod = make_user(n)
         roles.set_role(mod, roles.ROLE_MODERATOR)
         c = Client()
         c.force_login(mod)
+        return c
+
+    def waiting(self, text="Brand New"):
+        return AnswerSuggestion.objects.create(question=self.q, user=self.player, text=text)
+
+    def test_staff_can_add_a_waiting_suggestion_to_the_pool(self):
+        s = self.waiting()
+        c = self.mod_client(72)
         page = c.get(f"/staff/questions/{self.q.pk}/").content.decode()
         self.assertIn("Answers players suggested", page)
         self.assertIn("Brand New", page)
         before = self.q.answers.count()
-        key = AnswerSuggestion.objects.get().key
-        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "add"})
+        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": s.key, "action": "add"})
         self.assertEqual(self.q.answers.count(), before + 1)
-        self.assertEqual(AnswerSuggestion.objects.get().status, "added")
-        self.assertNotIn("Answers players suggested", c.get(f"/staff/questions/{self.q.pk}/").content.decode())
+        s.refresh_from_db()
+        self.assertEqual(s.status, "added")
+
+    def test_staff_can_remove_a_player_added_answer(self):
+        self.send("Junk Entry")
+        c = self.mod_client(74)
+        self.assertIn("Answers players added", c.get(f"/staff/questions/{self.q.pk}/").content.decode())
+        key = AnswerSuggestion.objects.get().key
+        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "remove"})
+        self.assertFalse(self.q.answers.filter(text="Junk Entry").exists())
+        self.assertEqual(AnswerSuggestion.objects.get().status, "dismissed")
 
     def test_staff_can_dismiss_and_players_cannot_review(self):
-        self.send("Meh")
-        key = AnswerSuggestion.objects.get().key
-        self.assertNotEqual(self.client.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "add"}).status_code, 200)
-        self.assertEqual(AnswerSuggestion.objects.get().status, "pending")
-        mod = make_user(73)
-        roles.set_role(mod, roles.ROLE_MODERATOR)
-        c = Client()
-        c.force_login(mod)
+        s = self.waiting("Meh")
+        self.assertNotEqual(self.client.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": s.key, "action": "add"}).status_code, 200)
+        s.refresh_from_db()
+        self.assertEqual(s.status, "pending")
+        c = self.mod_client(73)
         before = self.q.answers.count()
-        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "dismiss"})
-        self.assertEqual(AnswerSuggestion.objects.get().status, "dismissed")
+        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": s.key, "action": "dismiss"})
+        s.refresh_from_db()
+        self.assertEqual(s.status, "dismissed")
         self.assertEqual(self.q.answers.count(), before)
 
 

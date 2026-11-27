@@ -16,7 +16,7 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Count, F, Q
 
-from . import clock, scheduling
+from . import clock, pool, scheduling
 from .matching import MAX_ANSWER_LEN, compact, match_answer
 from .models import AnswerSuggestion, Attempt, Question, Response
 from .tiers import MAX_POINTS, tier_info
@@ -326,11 +326,14 @@ def get_state(user) -> dict:
     return state
 
 MAX_SUGGESTIONS_PER_QUESTION = 5
+PLAYER_ADDED_CAP = 40  # answers players can add to one question by themselves; after that it goes to staff review
 
 
 def suggest_answer(user, question_id: int, raw) -> dict:
     """A player who has finished their set suggests an answer a question should have accepted.
-    It only goes to the staff review list; it never changes scoring."""
+    It goes straight into the question's answer pool (so anyone still playing it can use it), unless
+    it's already covered or the question has had its share of player-added answers, in which case it
+    waits for staff. It never changes a score that has already been worked out."""
     text = " ".join(str(raw or "").split())
     if not text:
         raise GameError("empty", "Type an answer first.")
@@ -353,15 +356,30 @@ def suggest_answer(user, question_id: int, raw) -> dict:
         raise GameError("not_finished", "Finish all of today's questions first.", 403)
 
     question = response.question
-    if any(key in answer.match_keys for answer in question.answers.all()):
-        raise GameError("already_accepted", "That one is already accepted for this question.", 409)
     mine = AnswerSuggestion.objects.filter(question=question, user=user)
     if mine.filter(key=key).exists():
-        return {"ok": True, "repeat": True, "left": max(0, MAX_SUGGESTIONS_PER_QUESTION - mine.count())}
+        return {"ok": True, "repeat": True, "added": False, "left": max(0, MAX_SUGGESTIONS_PER_QUESTION - mine.count())}
+    answers = list(question.answers.all())
+    covered, _ = match_answer(text, answers)
+    if covered is not None:
+        raise GameError("already_accepted", f"That already counts. It matches “{covered.text}”.", 409)
     if mine.count() >= MAX_SUGGESTIONS_PER_QUESTION:
         raise GameError("limit", "You've sent the most suggestions allowed for this question.", 429)
+
+    auto = (
+        AnswerSuggestion.objects.filter(question=question, status=AnswerSuggestion.Status.ADDED).count()
+        < PLAYER_ADDED_CAP
+    )
     try:
-        AnswerSuggestion.objects.create(question=question, user=user, text=text)
+        with transaction.atomic():
+            AnswerSuggestion.objects.create(
+                question=question,
+                user=user,
+                text=text,
+                status=AnswerSuggestion.Status.ADDED if auto else AnswerSuggestion.Status.PENDING,
+            )
+            if auto:
+                pool.add_rows(question, [{"text": text, "aliases": []}])
     except IntegrityError:  # double click
-        pass
-    return {"ok": True, "repeat": False, "left": max(0, MAX_SUGGESTIONS_PER_QUESTION - mine.count())}
+        auto = False
+    return {"ok": True, "repeat": False, "added": auto, "left": max(0, MAX_SUGGESTIONS_PER_QUESTION - mine.count())}

@@ -19,6 +19,7 @@ from accounts import roles
 from game.models import AnswerSuggestion, Attempt, DayResult, Question
 
 from . import aifill, clock, llm, pool, scheduling, settlement, submissions
+from .matching import compact
 from .staff_forms import QuestionForm
 
 User = get_user_model()
@@ -270,6 +271,12 @@ def staff_question_edit(request, pk: int):
         .annotate(text=Min("text"), n=Count("id"))
         .order_by("-n", "text")
     )
+    added_by_players = list(
+        question.answer_suggestions.filter(status=AnswerSuggestion.Status.ADDED)
+        .values("key")
+        .annotate(text=Min("text"), n=Count("id"))
+        .order_by("text")
+    )
     played = [a for a in question.answers.all() if a.plays]
     played.sort(key=lambda a: (-a.plays, a.text))
     return render(
@@ -283,6 +290,7 @@ def staff_question_edit(request, pk: int):
             state=_state_label(question),
             played=played,
             player_answers=player_answers,
+            added_by_players=added_by_players,
         ),
     )
 
@@ -443,12 +451,20 @@ def staff_ai_fill_step(request):
 def staff_answer_suggestion(request, pk: int):
     """Add a player-suggested answer to the question's pool, or dismiss it."""
     question = get_object_or_404(Question, pk=pk)
-    pending = question.answer_suggestions.filter(status=AnswerSuggestion.Status.PENDING, key=request.POST.get("key", ""))
+    action = request.POST.get("action")
+    wanted = AnswerSuggestion.Status.ADDED if action == "remove" else AnswerSuggestion.Status.PENDING
+    pending = question.answer_suggestions.filter(status=wanted, key=request.POST.get("key", ""))
     first = pending.first()
     if first is None:
         messages.error(request, "That suggestion is already handled.")
         return redirect("staff_question_edit", pk=pk)
-    if request.POST.get("action") == "add":
+    if action == "remove":
+        gone = [a for a in question.answers.all() if compact(a.text) == first.key]
+        for answer in gone:
+            answer.delete()
+        pending.update(status=AnswerSuggestion.Status.DISMISSED)
+        messages.success(request, f"Removed “{first.text}” from the answer pool.")
+    elif action == "add":
         pool.add_rows(question, [{"text": first.text, "aliases": []}])
         pending.update(status=AnswerSuggestion.Status.ADDED)
         messages.success(request, f"Added “{first.text}” to the answer pool.")

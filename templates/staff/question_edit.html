@@ -70,10 +70,27 @@
     </form>
   </section>
 
+  {% if question and added_by_players %}
+  <section class="staff-card">
+    <header class="staff-card__head"><h2>Answers players added</h2></header>
+    <p class="staff-hint">Players who finish the day can add answers to the pool straight away. These are already in the pool above. Remove any that don't belong.</p>
+    <ul class="staff-sugg">
+      {% for s in added_by_players %}
+      <li>
+        <span class="staff-sugg__text">{{ s.text }}</span>
+        <span class="muted small">{{ s.n }} player{{ s.n|pluralize }}</span>
+        <form method="post" action="{% url 'staff_answer_suggestion' pk=question.pk %}">{% csrf_token %}<input type="hidden" name="key" value="{{ s.key }}">
+          <button class="btn btn--ghost btn--sm" name="action" value="remove" type="submit">Remove from pool</button></form>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
   {% if question and player_answers %}
   <section class="staff-card">
     <header class="staff-card__head"><h2>Answers players suggested</h2></header>
-    <p class="staff-hint">Players who finished the day can suggest answers they think should have counted. Adding one puts it in the pool for this question; it doesn't change scores that were already worked out.</p>
+    <p class="staff-hint">A question can take only so many player-added answers by itself. Past that, suggestions wait here for you. Adding one puts it in the pool; it doesn't change scores that were already worked out.</p>
     <ul class="staff-sugg">
       {% for s in player_answers %}
       <li>
