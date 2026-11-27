@@ -1,5 +1,6 @@
 import os
 import sys
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -177,17 +178,36 @@ OSU_CLIENT_SECRET = os.environ.get("OSU_CLIENT_SECRET", "")  # server-side only,
 OSU_REDIRECT_URI = f"{SITE_URL}/auth/callback/"
 # Hard-coded bootstrap admins (always). Extra ids can be added via ADMIN_OSU_IDS.
 DEFAULT_ADMIN_OSU_IDS = {9632648}
+# The only account that can add or remove moderators (Staff > Team): "soft kitten".
+OWNER_OSU_IDS = {9632648} | {int(x) for x in env_list("OWNER_OSU_IDS") if x.isdigit()}
+OWNER_USERNAMES = {"soft kitten"}
 ADMIN_OSU_IDS = DEFAULT_ADMIN_OSU_IDS | {int(x) for x in env_list("ADMIN_OSU_IDS") if x.isdigit()}
 # Fake sign-in for local development. Hard-disabled unless DEBUG is on.
 DEV_LOGIN = DEBUG and env_bool("DEV_LOGIN", True)
 
 # --- Game rules ----------------------------------------------------------------
-QUESTIONS_PER_DAY = 5
+QUESTIONS_PER_DAY = 3
 QUESTION_SECONDS = 25
 ANSWER_GRACE_SECONDS = 1.5  # network slack; the server clock is the only clock that counts
-BLEND_MIN_PLAYS = 30  # below this many valid answers the seeded tier is used as-is
-BLEND_FULL_PLAYS = 300  # at/above this the live answer share fully decides the tier
+MAX_REJECTS = 5  # answers turned away as "not in the pool" before the question is closed as a miss
+# Scores are hidden while you play. When the day ends (12 am Eastern / 9 pm Pacific) the finished day is scored from what everyone
+# answered (see game/settlement.py). A background thread does it lazily; a cron job can also run
+# `manage.py settle_day`, or hit /internal/settle/ with SETTLE_TOKEN.
+SETTLE_IN_BACKGROUND = not TESTING
+# The game day runs midnight to midnight in this zone: 12:00 am Eastern = 9:00 pm Pacific, all year.
+GAME_TIME_ZONE = os.environ.get("GAME_TIME_ZONE", "America/New_York")
+SETTLE_TOKEN = os.environ.get("SETTLE_TOKEN", "")
 SUGGESTIONS_PER_DAY = 3
+# Day #1 in share text ("osu!krillion #1"). Override with GAME_EPOCH=YYYY-MM-DD.
+try:
+    GAME_EPOCH = date.fromisoformat(os.environ.get("GAME_EPOCH", "2026-11-07"))
+except ValueError:
+    GAME_EPOCH = date(2026, 11, 7)
+
+# Optional LLM for staff alias + rarity suggestions (OpenAI-compatible API).
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
+LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-20b")
 
 # --- Site text / legal placeholders ------------------------------------------
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "")

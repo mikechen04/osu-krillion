@@ -3,19 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}osu! trivia: daily rare-answer quiz{% endblock %}</title>
-  <meta name="description" content="{% block description %}A daily osu! trivia game for the community. Five questions, one attempt, and the rarer your answer, the more it scores.{% endblock %}">
+  <title>{% block title %}osu!krillion: daily rare-answer quiz{% endblock %}</title>
+  <meta name="description" content="{% block description %}A daily osu! trivia game for the community. Three questions, one attempt, and the rarer your answer, the more it scores.{% endblock %}">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <meta name="theme-color" content="#191617">
   {% block og %}
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="osu! trivia">
-  <meta property="og:title" content="osu! trivia: daily rare-answer quiz">
-  <meta property="og:description" content="Five osu! questions a day. The rarer your answer, the more it scores.">
+  <meta property="og:site_name" content="osu!krillion">
+  <meta property="og:title" content="osu!krillion: daily rare-answer quiz">
+  <meta property="og:description" content="Three osu! questions a day. The rarer your answer, the more it scores.">
   <meta property="og:url" content="{{ SITE_URL }}{{ request.path }}">
   <meta name="twitter:card" content="summary">
   {% endblock %}
-  <link rel="icon" href="{% static 'img/logo.svg' %}" type="image/svg+xml">
+  <link rel="icon" href="{% static 'img/logo.png' %}" type="image/png">
   <link rel="preload" href="{% static 'fonts/exo-2-latin-wght-normal.woff2' %}" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{% static 'css/site.css' %}">
   {% if USE_TORUS %}<link rel="stylesheet" href="{% static 'css/torus.css' %}">{% endif %}
@@ -26,13 +26,14 @@
 
   <header class="top">
     <div class="shell nav__in">
-      <a class="brand" href="{% url 'home' %}" aria-label="osu! trivia, home">
-        <img class="brand__logo" src="{% static 'img/logo.svg' %}" alt="" width="36" height="36">
-        <span class="brand__osu">osu!</span><span>trivia</span>
+      <a class="brand" href="{% url 'home' %}" aria-label="osu!krillion, home">
+        <img class="brand__logo" src="{% static 'img/logo.png' %}" alt="" width="36" height="36">
+        <span class="brand__name"><span class="brand__osu">osu!</span>krillion</span>
       </a>
       {% with current=request.resolver_match.url_name %}
       <nav class="nav__links" aria-label="Main">
         <a href="{% url 'play' %}"{% if current == 'play' %} aria-current="page"{% endif %}>Play</a>
+        {% if user.is_authenticated %}<a href="{% url 'results' %}"{% if current == 'results' or current == 'results_day' %} aria-current="page"{% endif %}>Results</a>{% endif %}
         <a href="{% url 'leaderboard' %}"{% if current == 'leaderboard' %} aria-current="page"{% endif %}>Leaderboard</a>
         <a href="{% url 'suggest' %}"{% if current == 'suggest' %} aria-current="page"{% endif %}>Suggest</a>
         <a href="{% url 'faq' %}"{% if current == 'faq' %} aria-current="page"{% endif %}>FAQ</a>
@@ -40,7 +41,7 @@
       {% endwith %}
       <div class="nav__user">
         {% if user.is_authenticated %}
-          {% if user.is_staff %}<a class="btn btn--ghost btn--sm" href="{% url 'staff_home' %}">Staff</a>{% endif %}
+          {% if user.is_moderator %}<a class="btn btn--ghost btn--sm" href="{% url 'staff_home' %}">Staff</a>{% endif %}
           <a class="chip" href="{% url 'account' %}" title="Your account">
             {% include "partials/avatar.html" with u=user size="sm" %}<span class="chip__name">{{ user.display_name }}</span>
           </a>
@@ -71,7 +72,7 @@
         <a href="{% url 'suggest' %}">Suggest a question</a>
         <a href="{% url 'faq' %}#contact">Contact</a>
       </nav>
-      <p class="serious"><strong>osu! trivia</strong> is an unofficial fan project. It is not affiliated with, endorsed by, or connected to ppy Pty Ltd or osu!. “osu!” is a trademark of its respective owner.</p>
+      <p class="serious"><strong>osu!krillion</strong> is an unofficial fan project. It is not affiliated with, endorsed by, or connected to ppy Pty Ltd or osu!. “osu!” is a trademark of its respective owner.</p>
     </div>
   </footer>
 

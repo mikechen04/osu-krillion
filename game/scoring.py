@@ -1,56 +1,63 @@
-"""Turning "how often did people give this answer" into a tier.
+"""Turning "how many players gave this answer" into a tier, at the end of the day.
 
-Every accepted answer starts with a hand/LLM-seeded tier (1-5). Once a question has
-enough valid answers (BLEND_MIN_PLAYS) the real share of players who gave an answer is
-blended in, and from BLEND_FULL_PLAYS on it decides the tier alone.
-Rarer answer -> higher tier -> more points.
+Nothing is decided by hand. Every accepted answer in a question's pool is just an answer.
+Once the day is over, the share of players who gave each answer sets its rarity: the more people
+who wrote it, the more common it is, and the fewer, the rarer. Rarer answers score more.
+
+`baseline_tiers` is the plain rule. The AI pass (game/llm.py) may nudge a tier by one step, and
+`tidy_tiers` keeps the result fair: more popular answers are never rarer than less popular ones,
+and answers with the same number of players always share a tier.
 """
 
 import math
 
-from django.conf import settings
-from django.db.models import Count
-
 from .tiers import MAX_TIER
 
-# Share of valid answers at/above which an answer is "very common" (tier 1)
-# and at/below which it is "very rare" (tier 5). In between we interpolate on a log scale.
-COMMON_SHARE = 0.5
-RARE_SHARE = 0.01
+COMMON_SHARE = 0.5  # an answer given by half the players or more is "very common"
+RARE_FLOOR = 0.01  # nothing is treated as rarer than "1 in 100 players"
 
 
-def live_tier_value(share: float) -> float:
-    clamped = min(max(share, RARE_SHARE), COMMON_SHARE)
-    return 1 + (MAX_TIER - 1) * math.log(COMMON_SHARE / clamped) / math.log(COMMON_SHARE / RARE_SHARE)
+def _value(share: float, rare: float) -> float:
+    if rare >= COMMON_SHARE:
+        return 1.0 if share >= COMMON_SHARE else float(MAX_TIER)
+    clamped = min(max(share, rare), COMMON_SHARE)
+    return 1 + (MAX_TIER - 1) * math.log(COMMON_SHARE / clamped) / math.log(COMMON_SHARE / rare)
 
 
-def blend_weight(total_valid: int) -> float:
-    low, high = settings.BLEND_MIN_PLAYS, settings.BLEND_FULL_PLAYS
-    if total_valid < low:
-        return 0.0
-    if total_valid >= high:
-        return 1.0
-    return (total_valid - low) / (high - low)
+def baseline_tiers(counts: dict[int, int]) -> dict[int, int]:
+    """{answer_id: players who gave it} -> {answer_id: tier 1-5}. Answers nobody gave are left out."""
+    given = {k: v for k, v in counts.items() if v > 0}
+    total = sum(given.values())
+    if total == 0:
+        return {}
+    # With few players, an answer only one person gave is as rare as it can possibly be.
+    rare = max(RARE_FLOOR, 1.0 / total)
+    return {k: max(1, min(MAX_TIER, int(_value(v / total, rare) + 0.5))) for k, v in given.items()}
 
 
-def effective_tier(seed_tier: int, count: int, total_valid: int) -> int:
-    """`count` = valid answers equal to this one, `total_valid` = all valid answers to the question."""
-    weight = blend_weight(total_valid)
-    if weight == 0:
-        return seed_tier
-    share = max(count, 0.5) / total_valid  # 0.5 so a never-seen answer still gets a finite share
-    value = (1 - weight) * seed_tier + weight * live_tier_value(share)
-    return max(1, min(MAX_TIER, int(value + 0.5)))
+def tidy_tiers(counts: dict[int, int], tiers: dict[int, int]) -> dict[int, int]:
+    """Make tiers consistent with popularity (see module docstring)."""
+    given = sorted((k for k in tiers if counts.get(k, 0) > 0), key=lambda k: (-counts[k], k))
+    out: dict[int, int] = {}
+    floor = 1
+    index = 0
+    while index < len(given):
+        same = [k for k in given if counts[k] == counts[given[index]]]
+        tier = max(floor, min(max(1, min(MAX_TIER, int(tiers[k]))) for k in same))
+        for k in same:
+            out[k] = tier
+        floor = tier
+        index += len(same)
+    return out
 
 
-def answer_counts(question_id: int) -> tuple[dict[int, int], int]:
-    """({accepted_answer_id: times given}, total valid answers) for a question, finished answers only."""
-    from .models import Response
-
-    rows = (
-        Response.objects.filter(question_id=question_id, matched__isnull=False, answered_at__isnull=False)
-        .values("matched")
-        .annotate(n=Count("id"))
-    )
-    counts = {row["matched"]: row["n"] for row in rows}
-    return counts, sum(counts.values())
+def final_tiers(counts: dict[int, int], suggested: dict[int, int] | None = None) -> dict[int, int]:
+    """Baseline, optionally nudged by `suggested` (at most one tier either way), then tidied."""
+    base = baseline_tiers(counts)
+    if not suggested:
+        return tidy_tiers(counts, base)
+    merged = {}
+    for k, b in base.items():
+        want = suggested.get(k)
+        merged[k] = b if want is None else max(1, min(MAX_TIER, b + max(-1, min(1, int(want) - b))))
+    return tidy_tiers(counts, merged)

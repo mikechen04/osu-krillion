@@ -1,241 +1,315 @@
-"""Staff dashboard that uses the main site chrome (not the Django admin skin)."""
+"""Staff area: approve or deny questions, write questions, edit answer pools. Rarity is never set by
+hand (it is worked out after each day from what players answer). Only the owner manages moderators."""
 
-from datetime import date, timedelta
+import json
+from functools import wraps
 
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.core.paginator import Paginator
+from django.db.models import Count, Q
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-from django.utils import timezone
 from django.views.decorators.http import require_http_methods, require_POST
 
 from accounts import roles
-from core.models import Suggestion
-from game.models import AcceptedAnswer, Question
+from game.models import Attempt, DayResult, Question
 
-from . import clock, scheduling
+from . import clock, llm, pool, scheduling, settlement, submissions
+from .staff_forms import QuestionForm
 
 User = get_user_model()
+PAGE_SIZE = 25
+SHOW = {
+    "pending": Question.Status.PENDING,
+    "approved": Question.Status.APPROVED,
+    "denied": Question.Status.REJECTED,
+}
+
+
+def _moderator_required(view):
+    """Question tools: moderators, admins and the owner."""
+
+    @staff_member_required
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        if roles.is_moderator(request.user):
+            return view(request, *args, **kwargs)
+        messages.error(request, "Only moderators can use the staff area.")
+        return redirect("home")
+
+    return wrapped
 
 
 def _admin_required(view):
-    """Staff dashboard pages that only site admins may use."""
+    """Score tools: admins and the owner."""
 
     @staff_member_required
+    @wraps(view)
     def wrapped(request, *args, **kwargs):
         if not roles.is_admin(request.user):
-            messages.error(request, "Only admins can manage the team.")
+            messages.error(request, "Only admins can calculate scores.")
             return redirect("staff_home")
         return view(request, *args, **kwargs)
 
     return wrapped
 
 
-def _admin_change_url(question: Question) -> str:
-    return reverse("admin:game_question_change", args=[question.pk])
+def _owner_required(view):
+    """Team page: soft kitten only."""
+
+    @staff_member_required
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        if not roles.is_owner(request.user):
+            messages.error(request, "Only the site owner can add or remove moderators.")
+            return redirect("staff_home")
+        return view(request, *args, **kwargs)
+
+    return wrapped
 
 
-def _enrich_slots(slots):
-    out = []
-    for slot in slots:
-        q = slot["question"]
-        if q is None:
-            out.append({**slot, "rows": [], "plays": 0, "edit_url": None})
-            continue
-        rows, total = scheduling.answer_rarity_rows(q)
-        out.append(
-            {
-                **slot,
-                "rows": rows,
-                "plays": total,
-                "edit_url": _admin_change_url(q),
-                "answer_count": q.answers.count(),
-            }
-        )
-    return out
-
-
-def _staff_context(**extra):
+def _context(request, **extra):
+    counts = {key: _listed(status).count() for key, status in SHOW.items()}
     return {
-        "admin_root": "/" + settings.ADMIN_URL,
-        "n": settings.QUESTIONS_PER_DAY,
+        "is_owner": roles.is_owner(request.user),
+        "can_score": roles.is_admin(request.user),
+        "counts": counts,
+        "min_pool": scheduling.MIN_POOL,
         **extra,
     }
 
 
-@staff_member_required
-def staff_home(request):
+def _state_label(question: Question) -> str:
     today = clock.today()
-    tomorrow = today + timedelta(days=1)
-    pending_qs = Suggestion.objects.filter(status=Suggestion.Status.PENDING).select_related("user")
-    drafts = list(scheduling.draft_pool()[:40])
-    draft_total = Question.objects.filter(date__isnull=True).count()
-    today_slots = _enrich_slots(scheduling.day_slots(today))
-    tomorrow_slots = _enrich_slots(scheduling.day_slots(tomorrow))
+    if question.status == Question.Status.PENDING:
+        return "waiting for review"
+    if question.status == Question.Status.REJECTED:
+        return "denied"
+    if question.date is None:
+        return "approved, queued"
+    if question.date == today:
+        return "live today"
+    if question.date > today:
+        return f"up next, {question.date.isoformat()}"
+    return f"played {question.date.isoformat()}"
+
+
+def _listed(status):
+    """Questions for a review tab. Approved ones from days that are already over are history, not queue."""
+    qs = Question.objects.filter(status=status)
+    if status == Question.Status.APPROVED:
+        qs = qs.filter(Q(date__isnull=True) | Q(date__gte=clock.today()))
+    return qs
+
+
+def _approve(question: Question) -> bool:
+    if question.answers.count() < scheduling.MIN_POOL:
+        return False
+    question.status = Question.Status.APPROVED
+    question.save(update_fields=["status"])
+    submissions.mirror_review(question, approved=True)
+    scheduling.ensure_upcoming(2)
+    return True
+
+
+def _deny(question: Question) -> bool:
+    if question.date and question.date <= clock.today():
+        return False  # players have already seen it
+    question.status = Question.Status.REJECTED
+    question.date = question.position = None
+    question.save(update_fields=["status", "date", "position"])
+    submissions.mirror_review(question, approved=False)
+    return True
+
+
+def _decide(request, question: Question, action: str) -> bool:
+    """Shared by the list buttons and the edit form. Returns True if it did something."""
+    if action == "approve":
+        if _approve(question):
+            messages.success(request, "Approved. It will be used automatically on an upcoming day.")
+            return True
+        messages.error(request, f"Needs at least {scheduling.MIN_POOL} answers in its pool before it can be approved.")
+    elif action == "deny":
+        if _deny(question):
+            messages.success(request, "Denied.")
+            return True
+        messages.error(request, "That question has already been played, so it can't be denied.")
+    elif action == "reopen":
+        if question.date and question.date <= clock.today():
+            messages.error(request, "That question has already been played.")
+        else:
+            question.status = Question.Status.PENDING
+            question.date = question.position = None
+            question.save(update_fields=["status", "date", "position"])
+            messages.success(request, "Moved back to review.")
+            return True
+    return False
+
+
+@_moderator_required
+def staff_home(request):
+    submissions.sync_pending_suggestions()
+    show = request.GET.get("show", "pending")
+    if show not in SHOW:
+        show = "pending"
+    qs = _listed(SHOW[show]).prefetch_related("answers").select_related("submitted_by")
+    qs = qs.order_by("created_at", "id") if show == "pending" else qs.order_by("-created_at", "-id")
+    page = Paginator(qs, PAGE_SIZE).get_page(request.GET.get("page"))
+    cards = []
+    for question in page:
+        answers = list(question.answers.all())
+        cards.append(
+            {
+                "q": question,
+                "state": _state_label(question),
+                "preview": [a.text for a in answers[:10]],
+                "more": max(0, len(answers) - 10),
+                "size": len(answers),
+            }
+        )
     return render(
         request,
         "staff/home.html",
-        _staff_context(
-            today=today,
-            tomorrow=tomorrow,
-            today_ready=scheduling.day_ready(today),
-            tomorrow_ready=scheduling.day_ready(tomorrow),
-            today_slots=today_slots,
-            tomorrow_slots=tomorrow_slots,
-            tomorrow_free=scheduling.free_positions(tomorrow),
-            drafts=drafts,
-            draft_total=draft_total,
-            pending_suggestions=pending_qs.count(),
-            pending_list=list(pending_qs[:15]),
-            is_site_admin=roles.is_admin(request.user),
-            role=roles.role_of(request.user),
+        _context(
+            request,
+            tab=show,
+            show=show,
+            page=page,
+            cards=cards,
+            queue=scheduling.queue_size(),
+            days_covered=scheduling.days_covered(),
+            results=list(DayResult.objects.all()[:5]),
+            score_days=_score_days() if roles.is_admin(request.user) else [],
+            llm_ready=llm.llm_configured(),
         ),
     )
 
 
-@staff_member_required
-def staff_day(request, day: date):
-    today = clock.today()
-    tomorrow = today + timedelta(days=1)
-    slots = _enrich_slots(scheduling.day_slots(day))
-    filled = sum(1 for s in slots if s["question"])
+@_moderator_required
+@require_POST
+def staff_decide(request, pk: int):
+    question = get_object_or_404(Question, pk=pk)
+    _decide(request, question, request.POST.get("action", ""))
+    show = request.POST.get("show", "pending")
+    return redirect(f"{reverse('staff_home')}?show={show if show in SHOW else 'pending'}")
+
+
+def _save(request, form: QuestionForm, question: Question | None):
+    """Create or update from a valid form. Returns the saved question."""
+    data = form.cleaned_data
+    if question is None:
+        question = Question(source="staff", submitted_by=request.user, status=Question.Status.PENDING)
+        question.prompt, question.hint = data["prompt"], data["hint"].strip()
+        question.save()
+    else:
+        question.prompt, question.hint = data["prompt"], data["hint"].strip()
+        question.save(update_fields=["prompt", "hint"])
+    pool.save_pool(question, data["rows"])
+    for warning in data["warnings"]:
+        messages.warning(request, warning)
+    dupes = question.duplicate_keys()
+    if dupes:
+        messages.warning(request, "These spellings appear under more than one answer: " + ", ".join(dupes))
+    return question
+
+
+@_moderator_required
+@require_http_methods(["GET", "POST"])
+def staff_question_new(request):
+    form = QuestionForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        action = request.POST.get("action", "save")
+        if action == "approve" and not form.require_pool():
+            pass
+        else:
+            question = _save(request, form, None)
+            if action == "approve":
+                _decide(request, question, "approve")
+                return redirect("staff_home")
+            messages.success(request, "Saved. It's waiting in Review.")
+            return redirect("staff_home")
+    return render(request, "staff/question_edit.html", _context(request, tab="add", form=form, question=None))
+
+
+@_moderator_required
+@require_http_methods(["GET", "POST"])
+def staff_question_edit(request, pk: int):
+    question = get_object_or_404(Question.objects.prefetch_related("answers"), pk=pk)
+    initial = {"prompt": question.prompt, "hint": question.hint, "pool": pool.pool_text(question)}
+    form = QuestionForm(request.POST or None, initial=initial)
+    if request.method == "POST":
+        action = request.POST.get("action", "save")
+        if action == "deny":
+            _decide(request, question, "deny")
+            return redirect("staff_home")
+        if form.is_valid():
+            if action == "approve" and not form.require_pool():
+                pass
+            else:
+                _save(request, form, question)
+                if action == "approve":
+                    _decide(request, question, "approve")
+                else:
+                    messages.success(request, "Saved.")
+                if action == "approve":
+                    return redirect("staff_home")
+                return redirect("staff_question_edit", pk=question.pk)
+    played = [a for a in question.answers.all() if a.plays]
+    played.sort(key=lambda a: (-a.plays, a.text))
     return render(
         request,
-        "staff/day.html",
-        _staff_context(
-            day=day,
-            today=today,
-            tomorrow=tomorrow,
-            prev_day=day - timedelta(days=1),
-            next_day=day + timedelta(days=1),
-            slots=slots,
-            filled=filled,
-            ready=filled >= settings.QUESTIONS_PER_DAY,
-            free=scheduling.free_positions(day),
-            drafts=list(scheduling.draft_pool()[:40]),
-            is_site_admin=roles.is_admin(request.user),
-            role=roles.role_of(request.user),
+        "staff/question_edit.html",
+        _context(
+            request,
+            tab="add",
+            form=form,
+            question=question,
+            state=_state_label(question),
+            played=played,
         ),
     )
 
 
-@staff_member_required
+@_moderator_required
 @require_POST
-def staff_fill_day(request, day: date):
-    mode = request.POST.get("mode", "selected")
-    if mode == "auto":
-        placed, skipped = scheduling.fill_day_from_drafts(day, None)
-    else:
-        ids = [int(x) for x in request.POST.getlist("draft_ids") if str(x).isdigit()]
-        if not ids:
-            messages.warning(request, "Select at least one draft, or use auto-fill.")
-            return redirect("staff_day", day=day)
-        placed, skipped = scheduling.fill_day_from_drafts(day, ids)
-    if placed:
-        messages.success(request, f"Filled {placed} slot(s) on {day.isoformat()}.")
-    else:
-        messages.warning(request, "No slots filled. Need drafts with accepted answers and empty positions.")
-    if skipped:
-        messages.warning(request, f"Skipped {skipped} draft(s) with no accepted answers.")
-    return redirect("staff_day", day=day)
-
-
-@staff_member_required
-@require_POST
-def staff_schedule_tomorrow(request):
-    tomorrow = clock.today() + timedelta(days=1)
-    ids = [int(x) for x in request.POST.getlist("draft_ids") if str(x).isdigit()]
-    if not ids:
-        messages.warning(request, "Select at least one draft.")
-        return redirect("staff_home")
-    placed, skipped = scheduling.fill_day_from_drafts(tomorrow, ids)
-    leftover = [i for i in ids if Question.objects.filter(pk=i, date__isnull=True).exists()]
-    extra = 0
-    if leftover:
-        extra, skip2 = scheduling.schedule_drafts(leftover, start_day=tomorrow + timedelta(days=1))
-        skipped += skip2
-    total = placed + extra
-    if total:
-        messages.success(request, f"Scheduled {total} question(s) starting {tomorrow.isoformat()}.")
-    else:
-        messages.warning(request, "Nothing scheduled.")
-    if skipped:
-        messages.warning(request, f"Skipped {skipped} with no accepted answers.")
-    return redirect("staff_home")
-
-
-@staff_member_required
-@require_http_methods(["GET", "POST"])
-def staff_unschedule(request, pk: int):
-    """Turn a scheduled question back into a draft."""
+def staff_ai_answers(request):
+    """JSON: grow the pool with more answers and spellings. Nothing is saved until staff press Save."""
     try:
-        q = Question.objects.get(pk=pk)
-    except Question.DoesNotExist:
-        messages.error(request, "Question not found.")
-        return redirect("staff_home")
-    day = q.date
-    if request.method == "POST":
-        q.date = None
-        q.position = None
-        q.save(update_fields=["date", "position"])
-        messages.success(request, "Moved back to drafts.")
-        if day:
-            return redirect("staff_day", day=day)
-        return redirect("staff_home")
-    return redirect("staff_day", day=day) if day else redirect("staff_home")
+        payload = json.loads(request.body.decode() or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"error": "That request wasn't valid."}, status=400)
+    prompt = " ".join(str(payload.get("prompt") or "").split())
+    if len(prompt) < 8:
+        return JsonResponse({"error": "Write the question first."}, status=400)
+    rows, _ = pool.parse_pool(str(payload.get("pool") or ""))
+    if not llm.llm_configured():
+        return JsonResponse({"error": "No AI key is set up on the server."}, status=503)
+    extra = llm.expand_pool(prompt, rows)
+    if extra is None:
+        return JsonResponse({"error": "The AI didn't answer. Try again in a moment."}, status=502)
+    merged, added = pool.merge_rows(rows, extra)
+    return JsonResponse({"pool": pool.rows_to_text(merged), "added": added, "total": len(merged)})
 
 
-@staff_member_required
-@require_POST
-def staff_review_suggestion(request, pk: int):
-    suggestion = get_object_or_404(Suggestion, pk=pk, status=Suggestion.Status.PENDING)
-    action = request.POST.get("action")
-    if action == "approve":
-        with transaction.atomic():
-            question = Question.objects.create(prompt=suggestion.text, notes=f"From suggestion #{suggestion.pk}")
-            for line in suggestion.example_list():
-                AcceptedAnswer.objects.create(question=question, text=line, seed_tier=3)
-            suggestion.status = Suggestion.Status.APPROVED
-            suggestion.reviewed_at = timezone.now()
-            suggestion.created_question = question
-            suggestion.save()
-        messages.success(request, "Approved → unscheduled draft created. Add tiers/aliases, then schedule it.")
-    elif action == "reject":
-        suggestion.status = Suggestion.Status.REJECTED
-        suggestion.reviewed_at = timezone.now()
-        suggestion.save(update_fields=["status", "reviewed_at"])
-        messages.success(request, "Suggestion rejected.")
-    else:
-        messages.error(request, "Unknown action.")
-    return redirect("staff_home")
-
-
-@_admin_required
+@_owner_required
 def staff_team(request):
     return render(
         request,
         "staff/team.html",
-        _staff_context(
-            team=list(roles.team_queryset()),
-            today=clock.today(),
-            tomorrow=clock.today() + timedelta(days=1),
-            is_site_admin=True,
-            role=roles.ROLE_ADMIN,
-            bootstrap_ids=sorted(settings.ADMIN_OSU_IDS),
-        ),
+        _context(request, tab="team", team=list(roles.team_queryset())),
     )
 
 
-@_admin_required
+@_owner_required
 @require_POST
 def staff_set_role(request):
     who = (request.POST.get("who") or "").strip()
     role = (request.POST.get("role") or "").strip().lower()
-    if role not in {roles.ROLE_PLAYER, roles.ROLE_MODERATOR, roles.ROLE_ADMIN}:
-        messages.error(request, "Invalid role.")
+    if role not in {roles.ROLE_PLAYER, roles.ROLE_MODERATOR}:
+        messages.error(request, "You can only add or remove moderators here.")
         return redirect("staff_team")
 
     user = None
@@ -247,14 +321,72 @@ def staff_set_role(request):
         messages.error(request, "No such player. They need to sign in once first.")
         return redirect("staff_team")
 
-    if user.pk == request.user.pk and role != roles.ROLE_ADMIN:
-        messages.error(request, "You can’t demote yourself.")
-        return redirect("staff_team")
-
-    if user.osu_id in settings.ADMIN_OSU_IDS and role != roles.ROLE_ADMIN:
-        messages.error(request, "That osu! id is a bootstrap admin and stays admin.")
+    if roles.is_owner(user) or roles.is_admin(user):
+        messages.error(request, "That account's role can't be changed here.")
         return redirect("staff_team")
 
     roles.set_role(user, role)
-    messages.success(request, f"{user.display_name} is now {role}.")
+    messages.success(request, f"{user.display_name} is now {'a moderator' if role == roles.ROLE_MODERATOR else 'a regular player'}.")
     return redirect("staff_team")
+
+
+def _score_days(limit: int = 7) -> list[dict]:
+    """Recent days that have players, with whether they've been scored yet."""
+    rows = (
+        Attempt.objects.values("date")
+        .annotate(players=Count("id"), waiting=Count("id", filter=Q(settled=False)))
+        .order_by("-date")[:limit]
+    )
+    results = {r.date: r for r in DayResult.objects.filter(date__in=[row["date"] for row in rows])}
+    today = clock.today()
+    days = []
+    for row in rows:
+        result = results.get(row["date"])
+        if row["waiting"] == 0 and result is not None and result.status == DayResult.Status.DONE:
+            state = "scored with " + ("AI" if result.method == "llm" else "the plain rules")
+        elif row["date"] >= today:
+            state = "still being played"
+        else:
+            state = "waiting to be scored"
+        days.append({"date": row["date"], "players": row["players"], "state": state, "live": row["date"] >= today})
+    return days
+
+
+@_admin_required
+@require_POST
+def staff_settle(request):
+    """Calculate a day's scores now. Admins only. 'ai' asks the model to adjust rarities; 'rules' never calls it."""
+    from datetime import date as date_cls
+
+    try:
+        day = date_cls.fromisoformat(request.POST.get("day", ""))
+    except ValueError:
+        messages.error(request, "Pick a day first.")
+        return redirect("staff_home")
+    mode = request.POST.get("mode", "ai")
+    use_llm = mode != "rules"
+    if not Attempt.objects.filter(date=day).exists():
+        messages.error(request, "Nobody played that day.")
+        return redirect("staff_home")
+    result = settlement.settle_day(day, use_llm=use_llm, force=True)
+    when = day.strftime("%b %d").replace(" 0", " ")
+    if result is None:
+        messages.error(request, "That day couldn't be scored. Try again.")
+    else:
+        head = f"{when} scored for {result.players} player{'s' if result.players != 1 else ''}"
+        tail = " Players can see their results now."
+        if not use_llm:
+            messages.success(request, f"{head} without the AI.{tail}")
+        elif result.method == "llm":
+            messages.success(request, f"{head} with the AI.{tail}")
+        elif result.note == "nothing_to_compare":
+            messages.success(
+                request,
+                f"{head}. The AI wasn't needed: on every question players gave only one different answer, "
+                f"so there was nothing to compare yet.{tail}",
+            )
+        elif result.note == "no_key":
+            messages.warning(request, f"{head} without the AI because no AI key is set up.{tail}")
+        else:
+            messages.warning(request, f"{head} without the AI because it didn't answer. You can press the button again to retry.{tail}")
+    return redirect("staff_home")

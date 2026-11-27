@@ -88,10 +88,10 @@ class PageTests(TestCase):
 
     def test_home_cta_follows_state(self):
         with at(T0):
-            self.assertContains(Client().get("/"), "Sign in with osu! to play")
+            self.assertContains(Client().get("/"), "Sign in with osu!")
             c = Client()
             c.force_login(make_user(1))
-            self.assertContains(c.get("/"), "Play today’s set")
+            self.assertContains(c.get("/"), "Play today")
 
 
 class SuggestionTests(TestCase):
@@ -113,13 +113,19 @@ class SuggestionTests(TestCase):
         s = Suggestion.objects.get()
         self.assertEqual((s.status, s.user), ("pending", self.user))
         self.assertEqual(s.example_list(), ["timing", "bookmarks"])
-        self.assertFalse(Question.objects.exists())
+        # It becomes a pending question in the staff review queue, never a live one.
+        q = Question.objects.get()
+        self.assertEqual((q.status, q.source, q.date), ("pending", "player", None))
+        self.assertEqual(s.created_question, q)
+        self.assertEqual(sorted(a.text for a in q.answers.all()), ["bookmarks", "timing"])
 
     def test_validation(self):
         self.assertEqual(self.post(text="too short").status_code, 200)
-        self.assertEqual(self.post(examples="\n".join(f"a{i}" for i in range(11))).status_code, 200)
+        self.assertEqual(self.post(examples="\n".join(f"a{i}" for i in range(101))).status_code, 200)
         self.assertEqual(self.post(examples="x" * 81).status_code, 200)
         self.assertFalse(Suggestion.objects.exists())
+        self.assertEqual(self.post(examples="\n".join(f"a{i}" for i in range(100))).status_code, 302)
+        self.assertEqual(Suggestion.objects.get().example_list()[-1], "a99")
 
     def test_daily_limit_per_user(self):
         for i in range(3):
@@ -144,29 +150,40 @@ class SuggestionTests(TestCase):
 
 class ModerationTests(TestCase):
     def setUp(self):
+        from accounts import roles
+        from game import submissions
+
         self.staff = make_user(9)
-        self.staff.is_staff = self.staff.is_superuser = True
-        self.staff.save()
+        roles.set_role(self.staff, roles.ROLE_MODERATOR)
         self.client = Client()
         self.client.force_login(self.staff)
-        self.s1 = Suggestion.objects.create(user=make_user(1), text="Name a skin element in osu!", examples="cursor\nhitcircle")
+        self.s1 = Suggestion.objects.create(
+            user=make_user(1), text="Name a skin element in osu!", examples="cursor\nhitcircle\nsliderball"
+        )
         self.s2 = Suggestion.objects.create(user=make_user(2), text="Name a thing nobody likes?")
+        submissions.question_from_suggestion(self.s1)
+        submissions.question_from_suggestion(self.s2)
 
-    def test_approve_creates_unscheduled_draft_only(self):
-        res = self.client.post("/admin/core/suggestion/", {"action": "approve", "_selected_action": [self.s1.pk]}, follow=True)
-        self.assertEqual(res.status_code, 200)
+    def test_approve_in_admin_approves_the_question_but_never_schedules_it(self):
+        self.client.post("/admin/core/suggestion/", {"action": "approve", "_selected_action": [self.s1.pk]}, follow=True)
         self.s1.refresh_from_db()
         self.assertEqual(self.s1.status, "approved")
         q = self.s1.created_question
-        self.assertIsNone(q.date)  # never auto-published
-        self.assertIsNone(q.position)
-        self.assertEqual(sorted(a.text for a in q.answers.all()), ["cursor", "hitcircle"])
+        self.assertEqual(q.status, "approved")
+        self.assertIsNone(q.date)
+        self.assertEqual(sorted(a.text for a in q.answers.all()), ["cursor", "hitcircle", "sliderball"])
+
+    def test_approve_needs_a_big_enough_pool(self):
+        self.client.post("/admin/core/suggestion/", {"action": "approve", "_selected_action": [self.s2.pk]}, follow=True)
+        self.s2.refresh_from_db()
+        self.assertEqual(self.s2.status, "pending")
+        self.assertEqual(self.s2.created_question.status, "pending")
 
     def test_reject(self):
         self.client.post("/admin/core/suggestion/", {"action": "reject", "_selected_action": [self.s2.pk]})
         self.s2.refresh_from_db()
         self.assertEqual(self.s2.status, "rejected")
-        self.assertEqual(Question.objects.count(), 0)
+        self.assertEqual(self.s2.created_question.status, "rejected")
 
     def test_edit_in_admin(self):
         res = self.client.get(f"/admin/core/suggestion/{self.s1.pk}/change/")
@@ -191,31 +208,35 @@ class ModerationTests(TestCase):
 
 class AdminQuestionTests(TestCase):
     def setUp(self):
+        from accounts import roles
+
         self.staff = make_user(9)
-        self.staff.is_staff = self.staff.is_superuser = True
-        self.staff.save()
+        roles.set_role(self.staff, roles.ROLE_MODERATOR)
         self.client = Client()
         self.client.force_login(self.staff)
 
-    def test_add_question_with_answers_aliases_and_tiers(self):
+    FORMSET = {
+        "answers-TOTAL_FORMS": "2", "answers-INITIAL_FORMS": "0", "answers-MIN_NUM_FORMS": "0", "answers-MAX_NUM_FORMS": "1000",
+    }
+
+    def test_add_question_with_answers_and_aliases(self):
         data = {
-            "prompt": "Name a game mode", "hint": "", "date": "2026-12-01", "position": "1", "notes": "",
-            "answers-TOTAL_FORMS": "2", "answers-INITIAL_FORMS": "0", "answers-MIN_NUM_FORMS": "0", "answers-MAX_NUM_FORMS": "1000",
-            "answers-0-text": "Taiko", "answers-0-aliases": "drums\nosu!taiko", "answers-0-seed_tier": "2",
-            "answers-1-text": "Mania", "answers-1-aliases": "", "answers-1-seed_tier": "4",
+            "prompt": "Name a game mode", "hint": "", "status": "approved", "source": "staff", "date": "", "position": "", "notes": "",
+            **self.FORMSET,
+            "answers-0-text": "Taiko", "answers-0-aliases": "drums\nosu!taiko",
+            "answers-1-text": "Mania", "answers-1-aliases": "",
         }
         res = self.client.post("/admin/game/question/add/", data)
         self.assertEqual(res.status_code, 302, getattr(res, "context", None) and res.context["adminform"].errors)
         q = Question.objects.get()
         taiko = q.answers.get(text="Taiko")
-        self.assertEqual(taiko.seed_tier, 2)
         self.assertEqual(taiko.alias_list(), ["drums", "osu!taiko"])
         self.assertIn("osutaiko", taiko.match_keys)
         self.assertIn("taiko", taiko.match_keys)
 
     def test_position_required_when_scheduled(self):
         res = self.client.post("/admin/game/question/add/", {
-            "prompt": "x question", "date": "2026-12-01", "position": "", "hint": "", "notes": "",
+            "prompt": "x question", "status": "approved", "date": "2026-12-01", "position": "", "hint": "", "notes": "", "source": "",
             "answers-TOTAL_FORMS": "0", "answers-INITIAL_FORMS": "0", "answers-MIN_NUM_FORMS": "0", "answers-MAX_NUM_FORMS": "1000",
         })
         self.assertEqual(res.status_code, 200)
@@ -224,25 +245,11 @@ class AdminQuestionTests(TestCase):
     def test_one_question_per_slot(self):
         Question.objects.create(prompt="a", date="2026-12-01", position=1)
         res = self.client.post("/admin/game/question/add/", {
-            "prompt": "b question", "date": "2026-12-01", "position": "1", "hint": "", "notes": "",
+            "prompt": "b question", "status": "approved", "date": "2026-12-01", "position": "1", "hint": "", "notes": "", "source": "",
             "answers-TOTAL_FORMS": "0", "answers-INITIAL_FORMS": "0", "answers-MIN_NUM_FORMS": "0", "answers-MAX_NUM_FORMS": "1000",
         })
         self.assertEqual(res.status_code, 200)
         self.assertEqual(Question.objects.count(), 1)
-
-    def test_schedule_action_fills_next_open_slots(self):
-        drafts = []
-        for i in range(7):
-            q = Question.objects.create(prompt=f"draft {i}")
-            AcceptedAnswer.objects.create(question=q, text="x")
-            drafts.append(q.pk)
-        empty = Question.objects.create(prompt="no answers")  # skipped: nothing accepted yet
-        self.client.post("/admin/game/question/", {"action": "schedule_next_open_slots", "_selected_action": drafts + [empty.pk]})
-        slots = sorted(Question.objects.filter(date__isnull=False).values_list("date", "position"))
-        self.assertEqual(len(slots), 7)
-        self.assertEqual([p for _, p in slots[:5]], [1, 2, 3, 4, 5])
-        self.assertEqual(len({d for d, _ in slots}), 2)
-        self.assertIsNone(Question.objects.get(pk=empty.pk).date)
 
 
 class ClientIpTests(TestCase):

@@ -126,8 +126,10 @@ class LoginFlowTests(TestCase):
             self.client.get("/auth/callback/", {"code": "abc", "state": state})
         user = User.objects.get(osu_id=777)
         self.assertEqual((user.osu_username, user.country_code), ("Cookiezi", "KR"))
-        self.assertTrue(user.is_staff and user.is_superuser)
+        self.assertTrue(user.is_staff and not user.is_superuser)
         self.assertEqual(user.role, "admin")
+        self.assertTrue(user.is_site_admin)
+        self.assertTrue(user.is_moderator)  # bootstrap admins also keep question tools
         self.assertEqual(User.objects.count(), 1)
 
     @mock.patch("accounts.osu.fetch_profile", return_value={**PROFILE, "osu_id": 9632648, "username": "Bootstrap"})
@@ -173,9 +175,10 @@ class AccountPrivacyTests(TestCase):
         self.client.force_login(self.user)
 
     def _play(self):
-        from game.tests import play_all
+        from game.tests import play_all, settle
 
-        play_all(self.user, ["hd", "taiko", "SH", "ranked", "300"])
+        play_all(self.user, ["hd", "taiko", "SH"])
+        settle()
 
     def test_export_contains_my_data(self):
         self._play()
@@ -185,7 +188,7 @@ class AccountPrivacyTests(TestCase):
         self.assertIn("attachment", res["Content-Disposition"])
         data = json.loads(res.content)
         self.assertEqual(data["profile"]["osu_id"], 1)
-        self.assertEqual(data["attempts"][0]["score"], 160)
+        self.assertEqual(data["attempts"][0]["score"], 30)  # the only player: every answer is very common
         self.assertEqual(data["attempts"][0]["responses"][0]["your_answer"], "hd")
         self.assertEqual(data["suggestions"][0]["examples"], ["cursor"])
 

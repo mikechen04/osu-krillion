@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Results | osu!krillion{% endblock %}
+{% block content %}
+<div class="wrap section">
+  <h1 class="vh">Your results</h1>
+  {% if attempt %}
+  <div id="results" class="game"
+       data-api-url="{% url 'api_results' day=attempt.date %}"
+       data-seen-url="{% url 'api_results_seen' day=attempt.date %}"
+       data-leaderboard-url="{% url 'leaderboard' %}"
+       data-tier-names="{{ tier_names_json }}"
+       data-avatar="{{ user.avatar_url }}"
+       data-name="{{ user.display_name }}">
+    <noscript><div class="card"><p>The results reveal needs JavaScript. Please enable it and reload.</p></div></noscript>
+    <div class="card"><p class="muted">Loading your results…</p></div>
+  </div>
+  {% else %}
+  <div class="card center">
+    {% if played_today %}
+      <h2>Your results aren’t in yet</h2>
+      <p class="muted">Scores are worked out from what everyone answers, so they appear once today ends.</p>
+      <p>Results reveal in <strong data-countdown data-target="{{ NEXT_RESET_MS }}" data-now="{{ SERVER_NOW_MS }}" data-reload>--:--:--</strong></p>
+    {% else %}
+      <h2>Nothing to reveal yet</h2>
+      <p class="muted">Play a set and come back after 12 am Eastern / 9 pm Pacific to watch your results.</p>
+      <div class="cta row row--center"><a class="btn btn--pink" href="{% url 'play' %}">Play today</a></div>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}<script src="{% static 'js/results.js' %}" defer></script>{% endblock %}

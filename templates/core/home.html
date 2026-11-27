@@ -4,19 +4,20 @@
 <div class="wrap section">
   <section class="hero">
     <h1>How rare is your osu! knowledge?</h1>
-    <p class="lead">Answer five questions with the rarest answer you can think of.</p>
+    <p class="lead">Answer three questions with the rarest answer you can think of. Your score is a surprise.</p>
     <div class="cta">
       {% if not ready %}
-        <span class="btn btn--lg" aria-disabled="true">Today’s set isn’t ready yet</span>
+        <p class="cta__status" role="status">Today’s set isn’t ready yet.</p>
       {% elif cta == "login" %}
-        <a class="btn btn--pink btn--lg" href="{% url 'login' %}">Sign in with osu! to play</a>
+        <a class="btn btn--pink btn--lg" href="{% url 'login' %}">Sign in with osu!</a>
       {% elif cta == "play" %}
-        <a class="btn btn--pink btn--lg" href="{% url 'play' %}">Play today’s set</a>
+        <a class="btn btn--pink btn--lg" href="{% url 'play' %}">Play today</a>
       {% elif cta == "continue" %}
-        <a class="btn btn--pink btn--lg" href="{% url 'play' %}">Continue today’s set</a>
+        <a class="btn btn--pink btn--lg" href="{% url 'play' %}">Continue</a>
       {% else %}
-        <a class="btn btn--pink btn--lg" href="{% url 'play' %}">See your result</a>
+        <a class="btn btn--pink btn--lg" href="{% url 'play' %}">See result</a>
       {% endif %}
+      {% if reveal %}<a class="btn btn--blue btn--lg" href="{% url 'results' %}">Reveal your results</a>{% endif %}
       <a class="btn btn--blue btn--lg" href="{% url 'faq' %}">How it works</a>
     </div>
   </section>
@@ -25,20 +26,16 @@
     <div>
       <section class="block">
         <ol class="feed">
-          <li><span class="feed__n" aria-hidden="true">1</span><div><h2>answer quickly</h2><p>you get 25 seconds a question, click submit and check your score.</p></div></li>
-          <li><span class="feed__n" aria-hidden="true">2</span><div><h2>maximize ur pp</h2><p>every answer gets a tier. the lower you are, the more common your answer is.</p></div></li>
-          <li><span class="feed__n" aria-hidden="true">3</span><div><h2>compare</h2><p>climb the daily, weekly, all-time leaderboards, you can also share your result to ur fellow chuds</p></div></li>
+          <li><span class="feed__n" aria-hidden="true">1</span><div><h2>answer quickly</h2><p>you get 25 seconds a question. answers are checked against a big pool, and anything that isn’t close to one is turned away.</p></div></li>
+          <li><span class="feed__n" aria-hidden="true">2</span><div><h2>maximize ur pp</h2><p>you won’t see your score. after the day ends, answers are ranked by how many players wrote them, and the rarer yours was, the more it’s worth.</p></div></li>
+          <li><span class="feed__n" aria-hidden="true">3</span><div><h2>reveal</h2><p>come back after 12 am Eastern / 9 pm Pacific and watch your results appear one question at a time, then climb the daily, weekly and all-time leaderboards.</p></div></li>
         </ol>
       </section>
 
       <section class="block">
         <h2>Rarity tiers</h2>
         <ul class="ladder">
-          <li><span class="tier tier-1">osu chud</span> <span class="muted">Very common</span> <b>10</b></li>
-          <li><span class="tier tier-2">average player</span> <span class="muted">Common</span> <b>30</b></li>
-          <li><span class="tier tier-3">mechanically gifted</span> <span class="muted">Uncommon</span> <b>60</b></li>
-          <li><span class="tier tier-4">genetics abuser</span> <span class="muted">Rare</span> <b>85</b></li>
-          <li><span class="tier tier-5">veiny zany</span> <span class="muted">Very rare</span> <b>100</b></li>
+          {% for t in tiers %}<li><span class="tier tier-{{ t.level }}">{{ t.name }}</span> <span class="muted">{{ t.rarity }}</span> <b>{{ t.points }}</b></li>{% endfor %}
         </ul>
       </section>
     </div>
@@ -50,7 +47,7 @@
         <div class="usercard__body">
           <div class="usercard__name">{{ user.display_name }} {% include "partials/flag.html" with code=user.country_code %}</div>
           <div class="muted small">
-            {% if cta == "done" %}Finished today with {{ my_attempt.score }} points{% elif cta == "continue" %}Today’s set is in progress{% else %}Ready when you are{% endif %}
+            {% if cta == "done" %}Locked in. Your score is revealed at 12 am Eastern / 9 pm Pacific{% elif cta == "continue" %}Today’s set is in progress{% else %}Ready when you are{% endif %}
           </div>
         </div>
       </div>
@@ -59,18 +56,18 @@
       <section class="block stat-block countdown-card">
         <div class="muted small">Next set in</div>
         <div class="countdown" data-countdown data-target="{{ NEXT_RESET_MS }}" data-now="{{ SERVER_NOW_MS }}" data-reload>--:--:--</div>
-        <div class="muted small">New questions every day at 00:00 UTC</div>
+        <div class="muted small">New questions everyday @ 9pm PST/12am EST</div>
       </section>
 
       <section class="block side-lb">
-        <h2>Today’s top players</h2>
+        <h2>Yesterday’s top players</h2>
         {% if top %}
           <ol class="lb">
             {% for row in top %}{% include "partials/lb_row.html" %}{% endfor %}
           </ol>
           <p class="small mt"><a href="{% url 'leaderboard' %}">View full leaderboard</a></p>
         {% else %}
-          <p class="empty">Nobody’s finished today’s set yet. Be the first!</p>
+          <p class="empty">No scores yet. Play today and they’ll appear after the day ends.</p>
         {% endif %}
       </section>
     </aside>

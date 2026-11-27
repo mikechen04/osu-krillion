@@ -199,7 +199,7 @@ def export_data(request):
         ],
     }
     response = HttpResponse(json.dumps(data, indent=2, ensure_ascii=False), content_type="application/json")
-    response["Content-Disposition"] = 'attachment; filename="osu-trivia-my-data.json"'
+    response["Content-Disposition"] = 'attachment; filename="osu-krillion-my-data.json"'
     return response
 
 

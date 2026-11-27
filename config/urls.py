@@ -30,11 +30,16 @@ urlpatterns = [
     path("play/", game.play, name="play"),
     path("leaderboard/", game.leaderboard_page, name="leaderboard"),
     path("u/<str:username>/<isodate:day>/", game.share_page, name="share"),
+    path("results/", game.results_page, name="results"),
+    path("results/<isodate:day>/", game.results_page, name="results_day"),
     path("suggest/", core.suggest, name="suggest"),
     # JSON API used by the game screen
     path("api/game/state/", game.api_state, name="api_state"),
     path("api/game/next/", game.api_next, name="api_next"),
     path("api/game/answer/", game.api_answer, name="api_answer"),
+    path("api/game/results/<isodate:day>/", game.api_results, name="api_results"),
+    path("api/game/results/<isodate:day>/seen/", game.api_results_seen, name="api_results_seen"),
+    path("internal/settle/", game.internal_settle, name="internal_settle"),
     # Auth + account
     path("login/", accounts.login_view, name="login"),
     path("auth/callback/", accounts.callback, name="oauth_callback"),
@@ -49,16 +54,15 @@ urlpatterns = [
     path("cookies/", page("cookies"), name="cookies"),
     path("robots.txt", core.robots),
     path("healthz", core.healthz),
-    # Staff dashboard (main-site chrome) + classic Django admin for deep edits
+    # Staff area: approve or deny questions, write questions, edit answer pools. Django admin is for emergencies.
     path("staff/", staff.staff_home, name="staff_home"),
-    path("staff/day/<isodate:day>/", staff.staff_day, name="staff_day"),
-    path("staff/day/<isodate:day>/fill/", staff.staff_fill_day, name="staff_fill_day"),
-    path("staff/schedule-tomorrow/", staff.staff_schedule_tomorrow, name="staff_schedule_tomorrow"),
-    path("staff/unschedule/<int:pk>/", staff.staff_unschedule, name="staff_unschedule"),
-    path("staff/suggestions/<int:pk>/", staff.staff_review_suggestion, name="staff_review_suggestion"),
+    path("staff/questions/new/", staff.staff_question_new, name="staff_question_new"),
+    path("staff/questions/<int:pk>/", staff.staff_question_edit, name="staff_question_edit"),
+    path("staff/questions/<int:pk>/decide/", staff.staff_decide, name="staff_decide"),
+    path("staff/settle/", staff.staff_settle, name="staff_settle"),
+    path("staff/ai-answers/", staff.staff_ai_answers, name="staff_ai_answers"),
     path("staff/team/", staff.staff_team, name="staff_team"),
-    path("staff/team/role/", staff.staff_set_role, name="staff_set_role"),
-    path(settings.ADMIN_URL, admin.site.urls),
+    path("staff/team/role/", staff.staff_set_role, name="staff_set_role"),    path(settings.ADMIN_URL, admin.site.urls),
 ]
 
 if settings.DEV_LOGIN:

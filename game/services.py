@@ -1,8 +1,11 @@
-"""The game state machine. Everything that matters (timer, locking, scoring) happens here, server-side.
+"""The game state machine. Everything that matters (timer, locking, matching) happens here, server-side.
 
-Flow for one player on one UTC day:
+Flow for one player on one game day:
   start_next()  -> server creates the Response row and stamps `served_at`; that starts the 25s timer
-  submit_answer -> server checks its own clock, matches, scores, locks the row
+  submit_answer -> server checks its own clock, snaps the answer to the closest one in the pool
+                   (or turns it away), and locks the row. No score is shown: points are worked out
+                   after the day ends from what everyone answered (game/settlement.py) and the
+                   player watches them revealed on the results page.
 A question left unanswered is closed as a timeout the next time anything looks at it.
 """
 
@@ -11,26 +14,28 @@ from urllib.parse import quote
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Sum
+from django.db.models import Count, F, Q
 
-from . import clock, scoring
+from . import clock, scheduling
 from .matching import MAX_ANSWER_LEN, match_answer
 from .models import Attempt, Question, Response
 from .tiers import MAX_POINTS, tier_info
 
 
 class GameError(Exception):
-    def __init__(self, code: str, message: str, status: int = 400):
+    def __init__(self, code: str, message: str, status: int = 400, **extra):
         super().__init__(message)
-        self.code, self.message, self.status = code, message, status
+        self.code, self.message, self.status, self.extra = code, message, status, extra
 
 
 # --- helpers -----------------------------------------------------------------
 
 def todays_questions(day):
-    """The day's full set, or None if the admins haven't scheduled all of it."""
+    """The day's full set, or None if there aren't enough approved questions to fill it.
+    Gaps are filled automatically from the approved queue."""
     n = settings.QUESTIONS_PER_DAY
-    questions = list(Question.objects.filter(date=day).order_by("position"))
+    scheduling.ensure_day(day)
+    questions = list(Question.objects.filter(date=day, status=Question.Status.APPROVED).order_by("position"))
     if [q.position for q in questions] != list(range(1, n + 1)):
         return None
     return questions
@@ -40,7 +45,7 @@ def _deadline(response: Response):
     return response.served_at + timedelta(seconds=settings.QUESTION_SECONDS)
 
 
-def _close(response: Response, *, answered_at, raw="", normalized="", matched=None, tier=0, points=0, timed_out=False):
+def _close(response: Response, *, answered_at, raw="", normalized="", matched=None, timed_out=False):
     """Lock a response. The `answered_at IS NULL` filter makes this a compare-and-set, so two
     simultaneous submits can never both win. Returns True if this call did the locking."""
     updated = Response.objects.filter(pk=response.pk, answered_at__isnull=True).update(
@@ -48,19 +53,18 @@ def _close(response: Response, *, answered_at, raw="", normalized="", matched=No
         raw_answer=raw,
         normalized=normalized,
         matched=matched,
-        tier=tier,
-        points=points,
         timed_out=timed_out,
     )
     return updated == 1
 
 
 def _refresh_attempt(attempt: Attempt):
-    agg = attempt.responses.filter(answered_at__isnull=False).aggregate(score=Sum("points"), n=Count("id"))
-    fields = {"score": agg["score"] or 0}
+    agg = attempt.responses.filter(answered_at__isnull=False).aggregate(n=Count("id"))
+    fields = {}
     if agg["n"] == settings.QUESTIONS_PER_DAY and attempt.finished_at is None:
         fields["finished_at"] = clock.now()
-    Attempt.objects.filter(pk=attempt.pk).update(**fields)
+    if fields:
+        Attempt.objects.filter(pk=attempt.pk).update(**fields)
 
 
 def _settle(attempt: Attempt, at):
@@ -111,6 +115,7 @@ def submit_answer(user, question_id: int, raw) -> tuple[dict, dict]:
     if len(raw) > MAX_ANSWER_LEN:
         raise GameError("too_long", f"Answers can be at most {MAX_ANSWER_LEN} characters.")
     now = clock.now()
+    rejected = None
 
     with transaction.atomic():
         response = (
@@ -130,34 +135,50 @@ def submit_answer(user, question_id: int, raw) -> tuple[dict, dict]:
         else:
             answers = list(response.question.answers.all())
             matched, normalized = match_answer(raw, answers)
-            tier = points = 0
-            if matched is not None:
-                counts, total = scoring.answer_counts(response.question_id)
-                tier = scoring.effective_tier(matched.seed_tier, counts.get(matched.pk, 0), total)
-                points = tier_info(tier).points
-            if not _close(
-                response,
-                answered_at=now,
-                raw=raw,
-                normalized=normalized,
-                matched=matched,
-                tier=tier,
-                points=points,
-            ):
+            if matched is None:
+                # Not close to anything in the pool: turn it away, keep the clock running.
+                used = response.rejects + 1
+                Response.objects.filter(pk=response.pk).update(rejects=F("rejects") + 1)
+                if used >= settings.MAX_REJECTS:
+                    _close(response, answered_at=now, raw=raw, normalized=normalized)
+                else:
+                    left = max(0.0, (_deadline(response) - now).total_seconds())
+                    rejected = (settings.MAX_REJECTS - used, round(left, 2))
+            elif not _close(response, answered_at=now, raw=raw, normalized=normalized, matched=matched):
                 raise GameError("already_answered", "You've already answered this question.", 409)
-        _refresh_attempt(response.attempt)
+        if rejected is None:
+            _refresh_attempt(response.attempt)
+
+    if rejected is not None:
+        tries, left = rejected
+        raise GameError(
+            "no_match",
+            "That isn't in the answer pool. Try another answer." + (f" ({tries} tries left)" if tries < 3 else ""),
+            422,
+            tries_left=tries,
+            seconds_left=left,
+        )
 
     state = get_state(user)
     result = next((a for a in state["answered"] if a["question_id"] == question_id), None)
     return state, result
 
 
+def day_number(day) -> int:
+    """1-based day index for share text (osu!krillion #N)."""
+    return (day - settings.GAME_EPOCH).days + 1
+
+
 def share_text(attempt: Attempt, responses) -> str:
-    """Spoiler-free: score, one emoji per question tier, link. Never any answer text."""
+    """Spoiler-free: day number, score, one colour square per question. Never any answer text."""
     by_position = {r.position: r.tier for r in responses if r.answered_at}
     row = "".join(tier_info(by_position.get(p, 0)).emoji for p in range(1, settings.QUESTIONS_PER_DAY + 1))
-    max_score = settings.QUESTIONS_PER_DAY * MAX_POINTS
-    return f"osu! trivia · {attempt.date.isoformat()}\n{attempt.score}/{max_score}\n{row}\n{share_url(attempt)}"
+    return (
+        f"osu!krillion #{day_number(attempt.date)}\n"
+        f"{attempt.score}\n"
+        f"\n"
+        f"{row}"
+    )
 
 
 def share_url(attempt: Attempt) -> str:
@@ -166,47 +187,88 @@ def share_url(attempt: Attempt) -> str:
 
 
 def _entry(response: Response) -> dict:
-    tier = tier_info(response.tier)
+    """What the player may see about an answered question while the day is still running:
+    what they typed and which pool answer it counted as. Never a tier or points."""
     return {
         "question_id": response.question_id,
         "position": response.position,
         "prompt": response.question.prompt,
         "answer": response.raw_answer,
         "matched": response.matched.text if response.matched else None,
-        "tier": tier.level,
-        "tier_name": tier.name,
-        "emoji": tier.emoji,
-        "points": response.points,
         "timed_out": response.timed_out,
     }
 
 
-def _breakdown(responses) -> list[dict]:
-    """Most popular answers per question. Only shown once the player has finished."""
-    out = []
+def pending_reveal(user) -> Attempt | None:
+    """The player's most recent scored day they haven't watched yet."""
+    if not getattr(user, "is_authenticated", False):
+        return None
+    return (
+        Attempt.objects.filter(user=user, settled=True, revealed_at__isnull=True, responses__isnull=False)
+        .order_by("-date")
+        .distinct()
+        .first()
+    )
+
+
+def mark_revealed(attempt: Attempt) -> None:
+    Attempt.objects.filter(pk=attempt.pk, revealed_at__isnull=True).update(revealed_at=clock.now())
+
+
+def results_for(attempt: Attempt) -> dict:
+    """Everything the reveal animation and the results page need for one scored day."""
+    responses = list(attempt.responses.select_related("question", "matched").order_by("position"))
+    items = []
     for response in responses:
         question = response.question
-        counts, total = scoring.answer_counts(question.pk)
         answers = list(question.answers.all())
-        rows = []
-        for answer in sorted(answers, key=lambda a: (-counts.get(a.pk, 0), a.text)):
-            plays = counts.get(answer.pk, 0)
-            mine = response.matched_id == answer.pk
-            if plays == 0 and not mine:
-                continue
-            tier = tier_info(scoring.effective_tier(answer.seed_tier, plays, total))
-            rows.append(
-                {
-                    "text": answer.text,
-                    "plays": plays,
-                    "share": round(100 * plays / total, 1) if total else 0,
-                    "tier_name": tier.name,
-                    "emoji": tier.emoji,
-                    "mine": mine,
-                }
-            )
-        out.append({"position": response.position, "prompt": question.prompt, "total": total, "answers": rows[:8]})
-    return out
+        total = sum(a.plays for a in answers)
+        tier = tier_info(response.tier)
+        crowd = [
+            {
+                "text": a.text,
+                "plays": a.plays,
+                "share": round(100 * a.plays / total, 1) if total else 0,
+                "tier": a.final_tier or 0,
+                "mine": response.matched_id == a.pk,
+            }
+            for a in sorted(answers, key=lambda a: (-a.plays, a.text))
+            if a.plays or response.matched_id == a.pk
+        ]
+        mine = next((row for row in crowd if row["mine"]), None)
+        items.append(
+            {
+                "position": response.position,
+                "prompt": question.prompt,
+                "answer": response.raw_answer,
+                "matched": response.matched.text if response.matched else None,
+                "timed_out": response.timed_out,
+                "tier": tier.level,
+                "tier_name": tier.name,
+                "rarity": tier.rarity,
+                "emoji": tier.emoji,
+                "points": response.points,
+                "share": mine["share"] if mine else None,
+                "plays": mine["plays"] if mine else 0,
+                "total": total,
+                "crowd": crowd[:8],
+            }
+        )
+
+    field = Attempt.objects.filter(date=attempt.date, settled=True).filter(
+        Q(user__is_public=True) | Q(user=attempt.user)
+    )
+    return {
+        "date": attempt.date.isoformat(),
+        "day_number": day_number(attempt.date),
+        "score": attempt.score,
+        "max_score": settings.QUESTIONS_PER_DAY * MAX_POINTS,
+        "rank": field.filter(score__gt=attempt.score).count() + 1,
+        "players": field.count(),
+        "revealed": attempt.revealed_at is not None,
+        "items": items,
+        "share": {"text": share_text(attempt, responses), "url": share_url(attempt)},
+    }
 
 
 def get_state(user) -> dict:
@@ -217,16 +279,18 @@ def get_state(user) -> dict:
         "date": day.isoformat(),
         "total_questions": n,
         "question_seconds": settings.QUESTION_SECONDS,
-        "max_score": n * MAX_POINTS,
         "server_now_ms": int(now.timestamp() * 1000),
         "next_reset_ms": int(clock.next_reset(now).timestamp() * 1000),
         "ready": todays_questions(day) is not None,
         "status": "not_started",
         "answered": [],
         "current": None,
-        "score": 0,
         "finished": False,
+        "pending_reveal": None,
     }
+    waiting = pending_reveal(user)
+    if waiting is not None:
+        state["pending_reveal"] = waiting.date.isoformat()
 
     attempt = Attempt.objects.select_related("user").filter(user=user, date=day).first()
     if attempt is None:
@@ -237,7 +301,6 @@ def get_state(user) -> dict:
     answered = [r for r in responses if r.answered_at is not None]
     active = next((r for r in responses if r.answered_at is None), None)
     state["answered"] = [_entry(r) for r in answered]
-    state["score"] = sum(r.points for r in answered)
     state["ready"] = True
 
     if active is not None:
@@ -249,12 +312,11 @@ def get_state(user) -> dict:
             "prompt": active.question.prompt,
             "hint": active.question.hint,
             "seconds_left": round(max(0.0, left), 2),
+            "tries_left": max(0, settings.MAX_REJECTS - active.rejects),
         }
     elif len(answered) >= n:
         state["status"] = "finished"
         state["finished"] = True
-        state["share"] = {"text": share_text(attempt, responses), "url": share_url(attempt)}
-        state["breakdown"] = _breakdown(answered)
     else:
         state["status"] = "between"
     return state

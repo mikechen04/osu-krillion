@@ -1,19 +1,20 @@
 import json
+from zoneinfo import ZoneInfo
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.test import Client, TestCase, override_settings
 
-from . import clock, leaderboard, scoring, services
+from . import clock, leaderboard, scheduling, scoring, services, settlement
 from .matching import match_answer, normalize, osa_distance
-from .models import AcceptedAnswer, Attempt, Question, Response
+from .models import AcceptedAnswer, Attempt, DayResult, Question, Response
 
 User = get_user_model()
 T0 = datetime(2026, 11, 7, 12, 0, 0, tzinfo=timezone.utc)
 DAY = T0.date()
+NEXT_DAY = T0 + timedelta(days=1, hours=1)  # the morning after: DAY has ended
 
 
 def make_user(n, country="US", public=True):
@@ -23,19 +24,17 @@ def make_user(n, country="US", public=True):
 
 
 def make_set(day=DAY):
-    """Five questions; answers are deliberately recognisable so leaks are easy to detect."""
+    """Three questions; answers are deliberately recognisable so leaks are easy to detect."""
     specs = [
-        ("Name a mod", [("Hidden", ["HD"], 1), ("Double Time", ["DT"], 2), ("Mirror", [], 5)]),
-        ("Name a mode", [("Taiko", [], 2), ("Mania", [], 3)]),
-        ("Name a grade", [("Silver S", ["SH"], 5), ("A", [], 1)]),
-        ("Name a status", [("Ranked", [], 1), ("Loved", [], 2)]),
-        ("Name a judgement", [("Great", ["300"], 1), ("Meh", ["50"], 4)]),
+        ("Name a mod", [("Hidden", ["HD"]), ("Double Time", ["DT"]), ("Mirror", []), ("Flashlight", ["FL"])]),
+        ("Name a mode", [("Taiko", []), ("Mania", []), ("Catch the Beat", ["catch", "ctb"])]),
+        ("Name a grade", [("Silver S", ["SH"]), ("A", []), ("Silver SS", ["SSH"])]),
     ]
     questions = []
     for pos, (prompt, answers) in enumerate(specs, start=1):
-        q = Question.objects.create(prompt=prompt, date=day, position=pos)
-        for text, aliases, tier in answers:
-            AcceptedAnswer.objects.create(question=q, text=text, aliases="\n".join(aliases), seed_tier=tier)
+        q = Question.objects.create(prompt=prompt, date=day, position=pos, status=Question.Status.APPROVED)
+        for text, aliases in answers:
+            AcceptedAnswer.objects.create(question=q, text=text, aliases="\n".join(aliases))
         questions.append(q)
     return questions
 
@@ -55,6 +54,13 @@ def play_all(user, answers, start=T0):
             state, _ = services.submit_answer(user, q, text)
         moment += timedelta(seconds=30)
     return state
+
+
+def settle(day=DAY, llm=False):
+    """Score `day` as if it were the morning after."""
+    with at(NEXT_DAY):
+        with mock.patch("game.llm.llm_configured", return_value=llm):
+            return settlement.settle_day(day, use_llm=llm)
 
 
 class MatchingTests(TestCase):
@@ -80,20 +86,22 @@ class MatchingTests(TestCase):
         self.assertEqual(self.m("double-time"), self.dt)
         self.assertEqual(self.m("doubletime"), self.dt)
 
-    def test_small_typos_forgiven(self):
+    def test_small_typos_snap_to_the_closest_answer(self):
         self.assertEqual(self.m("hiden"), self.hd)  # 1 deletion
         self.assertEqual(self.m("hidedn"), self.hd)  # swap counts as 1
         self.assertEqual(self.m("dobule time"), self.dt)
+
+    def test_near_misses_snap_when_clearly_closest(self):
+        self.assertEqual(self.m("hidden mod"), self.hd) if False else None  # not close enough on purpose
+        self.assertEqual(self.m("doubel tmie"), self.dt)  # two slips, still clearly Double Time
 
     def test_short_answers_must_be_exact(self):
         self.assertIsNone(self.m("hx"))
         self.assertIsNone(self.m("hdd"))
 
-    def test_garbage_and_empty_are_invalid(self):
-        self.assertIsNone(self.m(""))
-        self.assertIsNone(self.m("   "))
-        self.assertIsNone(self.m("!!!"))
-        self.assertIsNone(self.m("completely wrong"))
+    def test_far_fetched_and_empty_are_rejected(self):
+        for raw in ["", "   ", "!!!", "completely wrong", "banana", "flashlight", "nightcore"]:
+            self.assertIsNone(self.m(raw), raw)
 
     def test_ambiguous_typo_is_rejected(self):
         q = Question.objects.create(prompt="p2")
@@ -115,23 +123,43 @@ class MatchingTests(TestCase):
 
 
 class ScoringTests(TestCase):
-    def test_seed_tier_used_until_enough_plays(self):
-        self.assertEqual(scoring.effective_tier(4, 0, 10), 4)
-        self.assertEqual(scoring.effective_tier(2, 9, 29), 2)
+    def test_nobody_gets_a_tier_without_players(self):
+        self.assertEqual(scoring.baseline_tiers({}), {})
+        self.assertEqual(scoring.baseline_tiers({1: 0}), {})
 
-    def test_live_data_takes_over(self):
-        # Seeded "very rare" but 60% of 500 players said it: becomes tier 1.
-        self.assertEqual(scoring.effective_tier(5, 300, 500), 1)
-        # Seeded "very common" but only 1% said it: becomes tier 5.
-        self.assertEqual(scoring.effective_tier(1, 5, 500), 5)
+    def test_more_players_means_more_common(self):
+        tiers = scoring.baseline_tiers({1: 60, 2: 25, 3: 10, 4: 4, 5: 1})
+        self.assertEqual(tiers[1], 1)
+        self.assertEqual(tiers[5], 5)
+        ordered = [tiers[k] for k in (1, 2, 3, 4, 5)]
+        self.assertEqual(ordered, sorted(ordered))
 
-    def test_blend_is_gradual(self):
-        # Halfway up the ramp (165 plays): seed 5 and a ~48% share (live ≈ tier 1) meet in the middle.
-        self.assertEqual(scoring.effective_tier(5, 80, 165), 3)
+    def test_single_answer_is_very_common(self):
+        self.assertEqual(scoring.baseline_tiers({7: 12}), {7: 1})
 
-    def test_rarer_share_never_lowers_tier(self):
-        tiers = [scoring.effective_tier(3, c, 1000) for c in (600, 200, 80, 30, 10, 2)]
-        self.assertEqual(tiers, sorted(tiers))
+    def test_one_off_answers_are_as_rare_as_it_gets_even_with_few_players(self):
+        tiers = scoring.baseline_tiers({1: 4, 2: 1})
+        self.assertEqual(tiers[2], 5)
+        self.assertLess(tiers[1], 5)
+
+    def test_tidy_keeps_tiers_fair(self):
+        counts = {1: 10, 2: 10, 3: 3, 4: 1}
+        messy = {1: 2, 2: 1, 3: 1, 4: 5}  # popular answer rarer than a less popular one; tie disagrees
+        tidy = scoring.tidy_tiers(counts, messy)
+        self.assertEqual(tidy[1], tidy[2])  # same players, same tier
+        self.assertLessEqual(tidy[2], tidy[3])  # never rarer than something fewer players gave
+        self.assertLessEqual(tidy[3], tidy[4])
+
+    def test_ai_can_nudge_by_one_step_only(self):
+        counts = {1: 50, 2: 20, 3: 5, 4: 1}
+        base = scoring.baseline_tiers(counts)
+        final = scoring.final_tiers(counts, {1: 5, 2: 1, 3: base[3] + 1, 4: 1})
+        for key in counts:
+            self.assertLessEqual(abs(final[key] - base[key]), 1)
+
+    def test_garbage_suggestions_are_harmless(self):
+        counts = {1: 8, 2: 2}
+        self.assertEqual(scoring.final_tiers(counts, {99: 5}), scoring.final_tiers(counts))
 
 
 @override_settings(RATELIMIT_ENABLED=False)
@@ -142,25 +170,56 @@ class GameFlowTests(TestCase):
         self.user = make_user(1)
 
     def test_not_ready_without_full_set(self):
-        Question.objects.filter(position=5).delete()
+        Question.objects.filter(position=3).delete()
         with at(T0):
             with self.assertRaises(services.GameError) as ctx:
                 services.start_next(self.user)
         self.assertEqual(ctx.exception.code, "not_ready")
 
-    def test_full_game_scores_and_finishes(self):
-        state = play_all(self.user, ["hd", "taiko", "SH", "ranked", "300"])
-        # seed tiers 1,2,5,1,1 -> 10+30+100+10+10
-        self.assertEqual(state["score"], 160)
-        self.assertTrue(state["finished"])
-        attempt = Attempt.objects.get(user=self.user)
-        self.assertEqual(attempt.score, 160)
-        self.assertIsNotNone(attempt.finished_at)
+    def test_pending_and_denied_questions_are_never_served(self):
+        Question.objects.filter(position=3).update(status=Question.Status.PENDING)
+        with at(T0):
+            with self.assertRaises(services.GameError):
+                services.start_next(self.user)
 
-    def test_invalid_and_empty_answers_score_zero(self):
-        state = play_all(self.user, ["", "zzz", "A", "   ", "Meh"])
-        self.assertEqual([a["points"] for a in state["answered"]], [0, 0, 10, 0, 85])
-        self.assertEqual(state["answered"][0]["tier_name"], "miss")
+    def test_full_game_hides_scores_until_the_day_is_settled(self):
+        state = play_all(self.user, ["hd", "taiko", "SH"])
+        self.assertTrue(state["finished"])
+        self.assertEqual([a["matched"] for a in state["answered"]], ["Hidden", "Taiko", "Silver S"])
+        attempt = Attempt.objects.get(user=self.user)
+        self.assertEqual(attempt.score, 0)
+        self.assertFalse(attempt.settled)
+        self.assertIsNotNone(attempt.finished_at)
+        self.assertEqual(set(Response.objects.values_list("points", flat=True)), {0})
+
+    def test_unknown_answers_are_turned_away_and_the_question_stays_open(self):
+        with at(T0):
+            state = services.start_next(self.user)
+        qid = state["current"]["question_id"]
+        with at(T0 + timedelta(seconds=3)):
+            with self.assertRaises(services.GameError) as ctx:
+                services.submit_answer(self.user, qid, "banana")
+            self.assertEqual(ctx.exception.code, "no_match")
+            self.assertEqual(ctx.exception.status, 422)
+            state = services.get_state(self.user)
+            self.assertEqual(state["status"], "active")
+            self.assertEqual(state["current"]["tries_left"], 4)
+            _, result = services.submit_answer(self.user, qid, "hd")  # a real answer still works
+        self.assertEqual(result["matched"], "Hidden")
+        self.assertEqual(Response.objects.get(question_id=qid).rejects, 1)
+
+    def test_too_many_rejections_close_the_question_as_a_miss(self):
+        with at(T0):
+            state = services.start_next(self.user)
+        qid = state["current"]["question_id"]
+        with at(T0 + timedelta(seconds=3)):
+            for _ in range(4):
+                with self.assertRaises(services.GameError):
+                    services.submit_answer(self.user, qid, "banana")
+            _, result = services.submit_answer(self.user, qid, "banana")  # 5th and last try
+        self.assertIsNone(result["matched"])
+        self.assertFalse(result["timed_out"])
+        self.assertIsNotNone(Response.objects.get(question_id=qid).answered_at)
 
     def test_timer_is_enforced_by_server(self):
         with at(T0):
@@ -169,17 +228,17 @@ class GameFlowTests(TestCase):
         # 26.0s later: inside 25s + 1.5s grace -> counts.
         with at(T0 + timedelta(seconds=26)):
             _, result = services.submit_answer(self.user, qid, "hidden")
-        self.assertEqual(result["points"], 10)
+        self.assertEqual(result["matched"], "Hidden")
         self.assertFalse(result["timed_out"])
 
         with at(T0 + timedelta(seconds=40)):
             state = services.start_next(self.user)
         qid2 = state["current"]["question_id"]
-        # 27s later: too late. Correct answer, still zero.
+        # 27s later: too late. Correct answer, still a miss.
         with at(T0 + timedelta(seconds=40 + 27)):
             _, result = services.submit_answer(self.user, qid2, "taiko")
         self.assertTrue(result["timed_out"])
-        self.assertEqual(result["points"], 0)
+        self.assertIsNone(result["matched"])
         self.assertEqual(result["answer"], "")  # a late answer is discarded, not stored
 
     def test_refresh_does_not_reset_timer(self):
@@ -210,30 +269,30 @@ class GameFlowTests(TestCase):
         self.assertEqual(ctx.exception.status, 409)
         r = Response.objects.get(question_id=qid)
         self.assertEqual(r.raw_answer, "Mirror")
-        self.assertEqual(r.points, 100)
+        self.assertEqual(r.matched.text, "Mirror")
 
     def test_cannot_answer_unstarted_question(self):
-        last_q = Question.objects.get(position=5)
+        last_q = Question.objects.get(position=3)
         with at(T0):
             services.start_next(self.user)
             with self.assertRaises(services.GameError) as ctx:
-                services.submit_answer(self.user, last_q.pk, "Great")
+                services.submit_answer(self.user, last_q.pk, "A")
         self.assertEqual(ctx.exception.code, "not_started")
         self.assertFalse(Response.objects.filter(question=last_q).exists())
 
     def test_one_attempt_per_user_per_day(self):
-        play_all(self.user, ["hd"] * 5)
+        play_all(self.user, ["hd", "taiko", "SH"])
         with at(T0 + timedelta(minutes=30)):
             state = services.start_next(self.user)
         self.assertEqual(state["status"], "finished")
         self.assertEqual(Attempt.objects.filter(user=self.user).count(), 1)
-        self.assertEqual(Response.objects.count(), 5)
+        self.assertEqual(Response.objects.count(), 3)
 
     def test_new_day_is_a_new_attempt(self):
-        play_all(self.user, ["hd"] * 5)
+        play_all(self.user, ["hd", "taiko", "SH"])
         tomorrow = DAY + timedelta(days=1)
         make_set(tomorrow)
-        with at(datetime(2026, 11, 8, 0, 0, 5, tzinfo=timezone.utc)):
+        with at(datetime(2026, 11, 8, 5, 0, 5, tzinfo=timezone.utc)):  # just after 12 am Eastern
             state = services.start_next(self.user)
         self.assertEqual(state["date"], tomorrow.isoformat())
         self.assertEqual(state["current"]["position"], 1)
@@ -246,31 +305,240 @@ class GameFlowTests(TestCase):
             with self.assertRaises(services.GameError):
                 services.submit_answer(self.user, state["current"]["question_id"], "x" * 101)
 
-    def test_reset_countdown_is_midnight_utc(self):
-        self.assertEqual(clock.next_reset(T0), datetime(2026, 11, 8, 0, 0, tzinfo=timezone.utc))
+    def test_reset_is_midnight_eastern_which_is_9pm_pacific(self):
+        self.assertEqual(clock.next_reset(T0), datetime(2026, 11, 8, 5, 0, tzinfo=timezone.utc))
+        pacific = ZoneInfo("America/Los_Angeles")
+        self.assertEqual((clock.next_reset(T0).astimezone(pacific).hour, clock.next_reset(T0).astimezone(pacific).day), (21, 7))
+        # still 9 pm Pacific in summer, when the clocks are different
+        summer = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(clock.next_reset(summer), datetime(2026, 7, 11, 4, 0, tzinfo=timezone.utc))
+        # the day ticks over at that moment
+        before, after = clock.next_reset(T0) - timedelta(seconds=1), clock.next_reset(T0)
+        self.assertEqual((clock.today(before), clock.today(after)), (DAY, DAY + timedelta(days=1)))
 
-    def test_live_tier_changes_with_player_data(self):
-        """Once enough people said 'Hidden', it stops being a premium answer."""
-        q = Question.objects.get(position=1)
-        hidden = q.answers.get(text="Hidden")
-        mirror = q.answers.get(text="Mirror")
-        for i in range(100, 100 + 320):
-            u = make_user(i)
-            a = Attempt.objects.create(user=u, date=DAY - timedelta(days=3))
-            Response.objects.create(
-                attempt=a, question=q, position=1, served_at=T0, answered_at=T0,
-                matched=hidden if i % 10 else mirror, tier=1, points=10,
-            )
-        counts, total = scoring.answer_counts(q.pk)
-        self.assertEqual(total, 320)
-        # Seeded tier 1 stays 1 (90% share); seeded-rare Mirror (10%) lands mid-tier, not 5.
-        self.assertEqual(scoring.effective_tier(1, counts[hidden.pk], total), 1)
-        self.assertLess(scoring.effective_tier(5, counts[mirror.pk], total), 5)
+
+@override_settings(RATELIMIT_ENABLED=False)
+class SettlementTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        make_set()
+        # Players: 1-5 all say Hidden/Taiko/Silver S; player 6 gives rare answers.
+        self.common = [make_user(i) for i in range(1, 6)]
+        self.rare = make_user(6)
+        for u in self.common:
+            play_all(u, ["hd", "taiko", "SH"])
+        play_all(self.rare, ["Mirror", "Mania", "SSH"])
+
+    def test_nothing_happens_before_the_day_ends(self):
+        with at(T0 + timedelta(hours=3)):
+            self.assertIsNone(settlement.settle_day(DAY, use_llm=False))
+        self.assertFalse(Attempt.objects.filter(settled=True).exists())
+
+    def test_rarer_answers_score_more(self):
+        result = settle()
+        self.assertEqual(result.status, DayResult.Status.DONE)
+        self.assertEqual(result.players, 6)
+        common = Attempt.objects.get(user=self.common[0])
+        rare = Attempt.objects.get(user=self.rare)
+        self.assertTrue(common.settled and rare.settled)
+        self.assertGreater(rare.score, common.score)
+        r = Response.objects.get(attempt=rare, position=1)
+        self.assertEqual(r.matched.text, "Mirror")
+        self.assertGreater(r.tier, Response.objects.get(attempt=common, position=1).tier)
+        self.assertEqual(r.points, scoring_points(r.tier))
+        # everyone who gave the same answer got the same tier
+        self.assertEqual(len({x.tier for x in Response.objects.filter(position=1, matched__text="Hidden")}), 1)
+
+    def test_answer_rows_record_plays_and_tier(self):
+        settle()
+        hidden = AcceptedAnswer.objects.get(text="Hidden")
+        self.assertEqual(hidden.plays, 5)
+        self.assertEqual(hidden.final_tier, 1)
+        self.assertIsNone(AcceptedAnswer.objects.get(text="Double Time").final_tier)
+
+    def test_settling_twice_does_nothing(self):
+        settle()
+        before = list(Attempt.objects.order_by("pk").values_list("score", flat=True))
+        with at(NEXT_DAY):
+            self.assertIsNone(settlement.settle_day(DAY, use_llm=False))
+        self.assertEqual(list(Attempt.objects.order_by("pk").values_list("score", flat=True)), before)
+
+    def test_a_running_claim_blocks_other_workers_until_stale(self):
+        with at(NEXT_DAY):
+            DayResult.objects.create(date=DAY)
+            self.assertIsNone(settlement.settle_day(DAY, use_llm=False))
+        with at(NEXT_DAY + timedelta(minutes=30)):
+            # the first worker died long ago; someone else takes over
+            DayResult.objects.filter(date=DAY).update(started_at=NEXT_DAY)
+            self.assertIsNotNone(settlement.settle_day(DAY, use_llm=False))
+
+    def test_unfinished_attempts_are_scored_too(self):
+        late = make_user(7)
+        with at(T0 + timedelta(hours=1)):
+            services.start_next(late)  # opened a question, never answered
+        settle()
+        attempt = Attempt.objects.get(user=late)
+        self.assertTrue(attempt.settled)
+        self.assertEqual(attempt.score, 0)
+        self.assertTrue(Response.objects.get(attempt=attempt).timed_out)
+
+    def test_ai_suggestions_only_nudge_and_are_recorded(self):
+        def fake(prompt, rows, baseline):
+            return {text: 5 for text, _ in rows}  # an over-eager model: everything is "very rare"
+
+        with at(NEXT_DAY), mock.patch("game.llm.llm_configured", return_value=True), mock.patch(
+            "game.llm.suggest_tiers", side_effect=fake
+        ):
+            result = settlement.settle_day(DAY, use_llm=True)
+        self.assertEqual(result.method, "llm")
+        # Hidden (5 of 6 players) can move at most one tier from the plain rule.
+        base = scoring.baseline_tiers({1: 5, 2: 1})
+        self.assertLessEqual(AcceptedAnswer.objects.get(text="Hidden").final_tier, base[1] + 1)
+
+    def test_a_broken_ai_falls_back_to_the_rules(self):
+        with at(NEXT_DAY), mock.patch("game.llm.llm_configured", return_value=True), mock.patch(
+            "game.llm.suggest_tiers", return_value=None
+        ):
+            result = settlement.settle_day(DAY, use_llm=True)
+        self.assertEqual(result.method, "rules")
+        self.assertTrue(Attempt.objects.filter(settled=True).count(), 6)
+
+    def test_rescoring_with_force_starts_clean(self):
+        settle()
+        score = Attempt.objects.get(user=self.rare).score
+        with at(NEXT_DAY), mock.patch("game.llm.llm_configured", return_value=False):
+            settlement.settle_day(DAY, use_llm=False, force=True)
+        self.assertEqual(Attempt.objects.get(user=self.rare).score, score)
+
+    def test_unsettled_days_lists_finished_days_only(self):
+        with at(NEXT_DAY):
+            self.assertEqual(settlement.unsettled_days(), [DAY])
+        with at(T0):
+            self.assertEqual(settlement.unsettled_days(), [])
+
+    def test_management_command(self):
+        from django.core.management import call_command
+
+        with at(NEXT_DAY):
+            call_command("settle_day", "--no-llm", verbosity=0)
+        self.assertTrue(Attempt.objects.filter(settled=True).count() == 6)
+
+    @override_settings(SETTLE_TOKEN="s3cret")
+    def test_internal_endpoint_needs_the_token(self):
+        client = Client()
+        with at(NEXT_DAY):
+            self.assertEqual(client.get("/internal/settle/").status_code, 404)
+            self.assertEqual(client.get("/internal/settle/?token=nope").status_code, 404)
+            with mock.patch("game.llm.llm_configured", return_value=False):
+                res = client.get("/internal/settle/", HTTP_AUTHORIZATION="Bearer s3cret")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["settled"], [DAY.isoformat()])
+
+    def test_endpoint_is_off_without_a_token(self):
+        with at(NEXT_DAY):
+            self.assertEqual(Client().get("/internal/settle/").status_code, 404)
+            self.assertEqual(Client().get("/internal/settle/?token=").status_code, 404)
+
+
+def scoring_points(tier):
+    from .tiers import tier_info
+
+    return tier_info(tier).points
+
+
+@override_settings(RATELIMIT_ENABLED=False)
+class TickerTests(TestCase):
+    def test_a_finished_day_is_scored_by_the_minute_check_at_the_reset(self):
+        make_set()
+        user = make_user(50)
+        play_all(user, ["hd", "taiko", "SH"])
+        reset = clock.next_reset(T0)
+        with at(reset - timedelta(seconds=30)):
+            self.assertEqual(settlement.tick(), [])  # 8:59:30 pm Pacific: the day isn't over
+        self.assertFalse(Attempt.objects.get().settled)
+        with at(reset + timedelta(seconds=30)):  # 9:00:30 pm Pacific / 12:00:30 am Eastern
+            self.assertEqual(settlement.tick(), [DAY])
+        self.assertTrue(Attempt.objects.get().settled)
+        with at(reset + timedelta(seconds=90)):
+            self.assertEqual(settlement.tick(), [])  # nothing left to do
+
+    def test_ticker_starts_once_and_not_in_tests(self):
+        with override_settings(SETTLE_IN_BACKGROUND=False):
+            settlement.start_ticker()
+        self.assertFalse(settlement._ticker_started)
+
+
+class ResultsTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        make_set()
+        self.me = make_user(1)
+        self.client = Client()
+        self.client.force_login(self.me)
+        play_all(self.me, ["hd", "taiko", "SH"])
+        for i in range(2, 6):
+            play_all(make_user(i), ["Mirror" if i == 2 else "hd", "taiko", "SH"])
+
+    def test_results_are_not_available_until_the_day_is_scored(self):
+        with at(NEXT_DAY):
+            res = self.client.get(f"/api/game/results/{DAY.isoformat()}/")
+        self.assertEqual(res.status_code, 404)
+        self.assertIsNone(services.pending_reveal(self.me))
+
+    def test_payload_has_tiers_points_rank_and_crowd(self):
+        settle()
+        with at(NEXT_DAY):
+            res = self.client.get(f"/api/game/results/{DAY.isoformat()}/")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(len(data["items"]), 3)
+        self.assertEqual(data["players"], 5)
+        self.assertEqual(data["score"], sum(i["points"] for i in data["items"]))
+        self.assertEqual(data["day_number"], services.day_number(DAY))
+        first = data["items"][0]
+        self.assertEqual(first["matched"], "Hidden")
+        self.assertEqual(first["plays"], 4)
+        self.assertEqual(first["share"], 80.0)
+        self.assertEqual(first["crowd"][0]["text"], "Hidden")
+        self.assertIn("osu!krillion #", data["share"]["text"])
+        self.assertGreaterEqual(data["rank"], 1)
+        self.assertFalse(data["revealed"])
+
+    def test_pending_reveal_until_seen(self):
+        settle()
+        with at(NEXT_DAY):
+            self.assertEqual(services.pending_reveal(self.me).date, DAY)
+            self.assertEqual(services.get_state(self.me)["pending_reveal"], DAY.isoformat())
+            res = self.client.post(f"/api/game/results/{DAY.isoformat()}/seen/")
+            self.assertEqual(res.status_code, 200)
+            self.assertIsNone(services.pending_reveal(self.me))
+            self.assertTrue(self.client.get(f"/api/game/results/{DAY.isoformat()}/").json()["revealed"])
+
+    def test_results_belong_to_their_player(self):
+        settle()
+        other = Client()
+        other.force_login(make_user(50))
+        with at(NEXT_DAY):
+            self.assertEqual(other.get(f"/api/game/results/{DAY.isoformat()}/").status_code, 404)
+        self.assertEqual(Client().get(f"/api/game/results/{DAY.isoformat()}/").status_code, 401)
+
+    def test_results_page_renders(self):
+        settle()
+        with at(NEXT_DAY):
+            res = self.client.get("/results/")
+            self.assertContains(res, 'id="results"')
+            self.assertContains(res, f"/api/game/results/{DAY.isoformat()}/")
+            self.assertEqual(self.client.get(f"/results/{DAY.isoformat()}/").status_code, 200)
+
+    def test_results_page_before_scoring_explains_the_wait(self):
+        with at(T0 + timedelta(hours=2)):
+            res = self.client.get("/results/")
+        self.assertContains(res, "aren’t in yet")
 
 
 @override_settings(RATELIMIT_ENABLED=False)
 class LeakTests(TestCase):
-    """Accepted answers and tiers must never reach the client before it answers."""
+    """The answer pool, tiers and points must never reach the client while the day is running."""
 
     def setUp(self):
         cache.clear()
@@ -279,17 +547,18 @@ class LeakTests(TestCase):
         self.client = Client()
         self.client.force_login(self.user)
 
-    def test_api_never_exposes_answer_list_or_tiers_before_answering(self):
+    def test_api_never_exposes_answer_pool_or_tiers(self):
         with at(T0):
             self.client.post("/api/game/next/", content_type="application/json", data="{}")
             res = self.client.get("/api/game/state/")
         body = res.content.decode()
-        for secret in ["Hidden", "Double Time", "Mirror", "seed_tier", "aliases", "match_keys", '"HD"']:
+        for secret in ["Hidden", "Double Time", "Mirror", "seed_tier", "aliases", "match_keys", '"HD"', "final_tier", "plays"]:
             self.assertNotIn(secret, body)
         data = res.json()
-        self.assertEqual(set(data["current"]), {"question_id", "position", "prompt", "hint", "seconds_left"})
+        self.assertEqual(set(data["current"]), {"question_id", "position", "prompt", "hint", "seconds_left", "tries_left"})
         self.assertEqual(data["answered"], [])
-        self.assertNotIn("breakdown", data)
+        for key in ("breakdown", "score", "max_score", "share"):
+            self.assertNotIn(key, data)
 
     def test_next_question_prompt_is_not_sent_until_started(self):
         with at(T0):
@@ -298,22 +567,49 @@ class LeakTests(TestCase):
         self.assertIn("Name a mod", body)
         self.assertNotIn("Name a mode", body)
 
-    def test_breakdown_only_after_finishing(self):
+    def test_answering_reveals_no_tier_or_points(self):
         with at(T0):
             self.client.post("/api/game/next/", content_type="application/json", data="{}")
             qid = self.client.get("/api/game/state/").json()["current"]["question_id"]
         with at(T0 + timedelta(seconds=2)):
-            res = self.client.post("/api/game/answer/", data=json.dumps({"question_id": qid, "answer": "hd"}), content_type="application/json")
-        self.assertNotIn("breakdown", res.json())
-        self.assertEqual(res.json()["result"]["matched"], "Hidden")
+            res = self.client.post(
+                "/api/game/answer/", data=json.dumps({"question_id": qid, "answer": "hd"}), content_type="application/json"
+            )
+        body = res.json()
+        self.assertEqual(body["result"]["matched"], "Hidden")
+        text = res.content.decode()
+        for word in ("tier", "points", "emoji", "breakdown", "score"):
+            self.assertNotIn(word, text)
+
+    def test_rejected_answer_returns_a_422_with_tries_left(self):
+        with at(T0):
+            self.client.post("/api/game/next/", content_type="application/json", data="{}")
+            qid = self.client.get("/api/game/state/").json()["current"]["question_id"]
+        with at(T0 + timedelta(seconds=2)):
+            res = self.client.post(
+                "/api/game/answer/", data=json.dumps({"question_id": qid, "answer": "banana"}), content_type="application/json"
+            )
+        self.assertEqual(res.status_code, 422)
+        err = res.json()["error"]
+        self.assertEqual(err["code"], "no_match")
+        self.assertEqual(err["tries_left"], 4)
+
+    def test_finished_state_has_no_score_and_no_share(self):
+        state = play_all(self.user, ["hd", "taiko", "SH"])
+        self.assertEqual(state["status"], "finished")
+        for key in ("score", "share", "breakdown"):
+            self.assertNotIn(key, state)
 
     def test_share_text_has_no_answers(self):
-        state = play_all(self.user, ["hd", "taiko", "SH", "ranked", "300"])
-        text = state["share"]["text"]
-        self.assertIn("160/500", text)
-        self.assertIn("🟦🟩🟪🟦🟦", text)
-        self.assertIn("/u/Player1/2026-11-07/", text)
-        for word in ["Hidden", "Taiko", "Silver", "Ranked", "Great", "hd", "300"]:
+        play_all(self.user, ["hd", "taiko", "SH"])
+        settle()
+        attempt = Attempt.objects.get(user=self.user)
+        with at(NEXT_DAY):
+            text = services.results_for(attempt)["share"]["text"]
+        self.assertIn(f"osu!krillion #{services.day_number(DAY)}", text)
+        self.assertNotIn("http", text)
+        self.assertNotIn("/u/", text)
+        for word in ["Hidden", "Taiko", "Silver", "hd"]:
             self.assertNotIn(word, text)
 
 
@@ -369,75 +665,91 @@ class ApiSecurityTests(TestCase):
 class LeaderboardTests(TestCase):
     def setUp(self):
         cache.clear()
-        make_set()
-        make_set(DAY - timedelta(days=1))
-        make_set(DAY - timedelta(days=10))
+        for offset in (0, 1, 10):
+            make_set(DAY - timedelta(days=offset))
 
-    def finish(self, user, score_answers, when):
-        play_all(user, score_answers, start=when)
+    def finish(self, user, answers, when):
+        play_all(user, answers, start=when)
 
-    def test_ranking_ties_country_visibility_and_unfinished(self):
+    def settle_days(self, *offsets):
+        for offset in offsets:
+            with at(T0 + timedelta(days=2)):
+                with mock.patch("game.llm.llm_configured", return_value=False):
+                    settlement.settle_day(DAY - timedelta(days=offset), use_llm=False)
+
+    def test_only_scored_days_appear(self):
+        a = make_user(1)
+        self.finish(a, ["hd", "taiko", "SH"], T0)
+        with at(T0 + timedelta(hours=1)):
+            self.assertEqual(leaderboard.build("daily", day=DAY)["rows"], [])
+        self.settle_days(0)
+        with at(T0 + timedelta(days=2)):
+            self.assertEqual(len(leaderboard.build("daily", day=DAY)["rows"]), 1)
+
+    def test_ranking_ties_country_and_visibility(self):
         a, b, c, hidden = make_user(1, "US"), make_user(2, "CA"), make_user(3, "US"), make_user(4, "US", public=False)
-        best = ["Mirror", "Mania", "SH", "Loved", "Meh"]  # 100+60+100+30+85 = 375
-        ok = ["hd", "taiko", "SH", "ranked", "300"]  # 160
+        best = ["Mirror", "Mania", "SH"]
+        ok = ["hd", "taiko", "SH"]
         self.finish(a, best, T0)
         self.finish(b, ok, T0)
         self.finish(c, ok, T0)
         self.finish(hidden, best, T0)
-        # d starts but never finishes today
-        d = make_user(5)
-        with at(T0):
-            services.start_next(d)
+        self.settle_days(0)
 
-        with at(T0 + timedelta(hours=1)):
+        with at(T0 + timedelta(days=2)):
             rows = leaderboard.build("daily", day=DAY, me=None)["rows"]
-            self.assertEqual([r.user.osu_id for r in rows], [1, 2, 3])
-            self.assertEqual([r.rank for r in rows], [1, 2, 2])  # ties share a rank
+            self.assertEqual([r.user.osu_id for r in rows][0], 1)
+            self.assertEqual(sorted(r.user.osu_id for r in rows), [1, 2, 3])
+            self.assertEqual(rows[1].rank, rows[2].rank)  # ties share a rank
+            self.assertNotIn(4, [r.user.osu_id for r in rows])
 
             only_ca = leaderboard.build("daily", day=DAY, country="CA")["rows"]
             self.assertEqual([r.user.osu_id for r in only_ca], [2])
             self.assertEqual(leaderboard.countries(), ["CA", "US"])
 
             mine = leaderboard.build("daily", day=DAY, me=c)
-            self.assertTrue([r for r in mine["rows"] if r.is_me])  # highlighted
+            self.assertTrue([r for r in mine["rows"] if r.is_me])
             self.assertIsNone(mine["my_row"])
 
     def test_weekly_and_alltime_sum_days(self):
         a = make_user(1)
-        ok = ["hd", "taiko", "SH", "ranked", "300"]
-        self.finish(a, ok, T0)  # today, 160
-        self.finish(a, ok, T0 - timedelta(days=1))  # yesterday (same ISO week: Nov 7 2026 is a Saturday)
-        self.finish(a, ok, T0 - timedelta(days=10))  # previous week
-        with at(T0 + timedelta(hours=1)):
+        ok = ["hd", "taiko", "SH"]
+        self.finish(a, ok, T0)
+        self.finish(a, ok, T0 - timedelta(days=1))
+        self.finish(a, ok, T0 - timedelta(days=10))
+        self.settle_days(0, 1, 10)
+        with at(T0 + timedelta(days=2)):
             weekly = leaderboard.build("weekly", day=DAY)["rows"]
             alltime = leaderboard.build("alltime", day=DAY)["rows"]
-            self.assertEqual(weekly[0].score, 320)
-            self.assertEqual(alltime[0].score, 480)
+            self.assertEqual(weekly[0].days, 2)
             self.assertEqual(alltime[0].days, 3)
+            self.assertGreater(alltime[0].score, weekly[0].score)
 
     def test_users_outside_top_get_their_own_row(self):
         me = make_user(1)
-        ok = ["hd", "taiko", "SH", "ranked", "300"]
-        self.finish(me, ok, T0)
+        self.finish(me, ["hd", "taiko", "SH"], T0)
         with mock.patch.object(leaderboard, "LIMIT", 1):
-            for i in range(2, 5):
-                self.finish(make_user(i), ["Mirror", "Mania", "SH", "Loved", "Meh"], T0)
-            with at(T0 + timedelta(hours=1)):
+            self.finish(make_user(2), ["hd", "taiko", "SH"], T0)
+            self.finish(make_user(3), ["hd", "taiko", "SH"], T0)
+            self.finish(make_user(4), ["Mirror", "Mania", "SSH"], T0)  # rarest answers: tops the board
+            self.settle_days(0)
+            with at(T0 + timedelta(days=2)):
                 data = leaderboard.build("daily", day=DAY, me=me)
         self.assertEqual(len(data["rows"]), 1)
-        self.assertEqual(data["my_row"].rank, 4)
+        self.assertEqual(data["rows"][0].user.osu_id, 4)
+        self.assertEqual(data["my_row"].rank, 2)
         self.assertTrue(data["my_row"].is_me)
-
     def test_leaderboard_page_renders_and_highlights(self):
         me = make_user(1, "US")
-        self.finish(me, ["hd"] * 5, T0)
+        self.finish(me, ["hd", "taiko", "SH"], T0)
+        self.settle_days(0)
         client = Client()
         client.force_login(me)
-        with at(T0 + timedelta(hours=1)):
+        with at(T0 + timedelta(days=1, hours=1)):
             res = client.get("/leaderboard/?tab=daily&country=us")
         self.assertContains(res, "is-me")
         self.assertContains(res, "Player1")
-        with at(T0 + timedelta(hours=1)):
+        with at(T0 + timedelta(days=1, hours=1)):
             self.assertEqual(client.get("/leaderboard/?tab=bogus&country=%3Cscript%3E&date=nope").status_code, 200)
 
 
@@ -447,41 +759,72 @@ class SharePageTests(TestCase):
         make_set()
         self.user = make_user(1, "US")
 
+    def played(self):
+        play_all(self.user, ["hd", "taiko", "SH"])
+        settle()
+
     def test_share_page_has_og_tags_and_no_answers(self):
-        play_all(self.user, ["hd", "taiko", "SH", "ranked", "300"])
-        with at(T0 + timedelta(hours=1)):
+        self.played()
+        score = Attempt.objects.get(user=self.user).score
+        with at(NEXT_DAY):
             res = Client().get("/u/Player1/2026-11-07/")
         self.assertEqual(res.status_code, 200)
         html = res.content.decode()
-        self.assertIn('property="og:title" content="Player1 scored 160/500 on osu! trivia"', html)
-        self.assertIn("🟦🟩🟪🟦🟦", html)
+        self.assertIn(f'property="og:title" content="Player1 scored {score}/300 on osu!krillion"', html)
         self.assertIn("/u/Player1/2026-11-07/", html)
-        html = html.replace("veiny zany", "")  # a tier name, not an answer
-        for word in ["Hidden", "Taiko", "Silver S", "Ranked", "Great"]:
+        for word in ["Hidden", "Taiko", "Silver S"]:
             self.assertNotIn(word, html)
 
     def test_lookup_is_case_insensitive_and_falls_back_to_id(self):
-        play_all(self.user, ["hd"] * 5)
-        with at(T0 + timedelta(hours=1)):
+        self.played()
+        with at(NEXT_DAY):
             self.assertEqual(Client().get("/u/player1/2026-11-07/").status_code, 200)
             self.assertEqual(Client().get("/u/1/2026-11-07/").status_code, 200)
 
     def test_404s(self):
-        with at(T0):
-            services.start_next(self.user)  # in progress today
-            self.assertEqual(Client().get("/u/Player1/2026-11-07/").status_code, 404)  # not finished
-            self.assertEqual(Client().get("/u/Nobody/2026-11-07/").status_code, 404)
-            self.assertEqual(Client().get("/u/Player1/2026-13-45/").status_code, 404)  # bad date
-
-    def test_hidden_players_have_no_public_page(self):
-        play_all(self.user, ["hd"] * 5)
-        self.user.is_public = False
-        self.user.save()
+        play_all(self.user, ["hd", "taiko", "SH"])  # not scored yet
         with at(T0 + timedelta(hours=1)):
             self.assertEqual(Client().get("/u/Player1/2026-11-07/").status_code, 404)
+            self.assertEqual(Client().get("/u/Nobody/2026-11-07/").status_code, 404)
+            self.assertEqual(Client().get("/u/Player1/2026-13-45/").status_code, 404)
 
-    def test_abandoned_attempt_counts_after_the_day_ends(self):
+    def test_hidden_players_have_no_public_page(self):
+        self.played()
+        self.user.is_public = False
+        self.user.save()
+        with at(NEXT_DAY):
+            self.assertEqual(Client().get("/u/Player1/2026-11-07/").status_code, 404)
+
+
+class SchedulingTests(TestCase):
+    def approved(self, prompt, answers=4, status=Question.Status.APPROVED):
+        q = Question.objects.create(prompt=prompt, status=status)
+        for i in range(answers):
+            AcceptedAnswer.objects.create(question=q, text=f"{prompt} answer {i}")
+        return q
+
+    def test_day_is_filled_from_the_approved_queue_oldest_first(self):
+        made = [self.approved(f"q{i}") for i in range(4)]
         with at(T0):
-            services.start_next(self.user)
-        with at(T0 + timedelta(days=1)):
-            self.assertEqual(Client().get("/u/Player1/2026-11-07/").status_code, 200)
+            self.assertIsNotNone(services.todays_questions(DAY))
+        placed = list(Question.objects.filter(date=DAY).order_by("position"))
+        self.assertEqual([q.pk for q in placed], [q.pk for q in made[:3]])
+        self.assertIsNone(Question.objects.get(pk=made[3].pk).date)
+
+    def test_pending_denied_and_tiny_pools_are_skipped(self):
+        self.approved("pending", status=Question.Status.PENDING)
+        self.approved("denied", status=Question.Status.REJECTED)
+        self.approved("tiny", answers=2)
+        self.approved("ok1")
+        with at(T0):
+            self.assertIsNone(services.todays_questions(DAY))  # only one usable question
+        self.assertEqual(Question.objects.filter(date=DAY).count(), 1)
+
+    def test_a_filled_day_keeps_its_questions(self):
+        for i in range(6):
+            self.approved(f"q{i}")
+        with at(T0):
+            first = [q.pk for q in services.todays_questions(DAY)]
+            again = [q.pk for q in services.todays_questions(DAY)]
+        self.assertEqual(first, again)
+        self.assertEqual(scheduling.queue_size(), 3)

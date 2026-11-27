@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Play | osu! trivia{% endblock %}
+{% block title %}Play | osu!krillion{% endblock %}
 {% block content %}
 <div class="wrap section">
-  <h1 class="vh">Today’s osu! trivia</h1>
+  <h1 class="vh">Today’s osu!krillion</h1>
   <div id="game" class="game"
        data-state-url="{% url 'api_state' %}"
        data-next-url="{% url 'api_next' %}"
        data-answer-url="{% url 'api_answer' %}"
-       data-leaderboard-url="{% url 'leaderboard' %}"
+       data-results-url="{% url 'results' %}"
        data-avatar="{{ user.avatar_url }}"
        data-name="{{ user.display_name }}">
     <noscript><div class="card"><p>This game needs JavaScript to run the question timer. Please enable it and reload.</p></div></noscript>

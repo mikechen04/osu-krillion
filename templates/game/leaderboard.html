@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Leaderboard | osu! trivia{% endblock %}
+{% block title %}Leaderboard | osu!krillion{% endblock %}
 {% block content %}
 <div class="wrap section">
   <h1>Leaderboard</h1>
@@ -20,7 +20,7 @@
           {% if next_day %}<a class="btn btn--ghost btn--sm" href="?tab=daily&amp;date={{ next_day|date:'Y-m-d' }}{% if country %}&amp;country={{ country }}{% endif %}" aria-label="Next day">Next</a>{% endif %}
         </div>
       {% elif period == "weekly" %}
-        <span class="daynav">{{ week.0|date:"M j" }} to {{ week.1|date:"M j, Y" }} (Mon to Sun, UTC)</span>
+        <span class="daynav">{{ week.0|date:"M j" }} to {{ week.1|date:"M j, Y" }} (Mon to Sun)</span>
       {% else %}
         <span class="daynav">Every day, all added up</span>
       {% endif %}
@@ -32,7 +32,7 @@
       <div>
         <label for="country" class="small muted">Country</label>
         <select id="country" name="country" data-country-select>
-          <option value="">🌍 All countries</option>
+          <option value="">All countries</option>
           {% for code in countries %}<option value="{{ code }}" data-cc="{{ code }}"{% if code == country %} selected{% endif %}>{{ code }}</option>{% endfor %}
         </select>
       </div>
@@ -48,10 +48,10 @@
       <p class="lb-gap" aria-hidden="true">⋯</p>
       <ol class="lb" aria-label="Your ranking">{% include "partials/lb_row.html" with row=my_row show_days=True %}</ol>
     {% endif %}
-    <p class="muted small mt">Only finished sets count. Players who hide in their account settings aren’t listed. The daily max is {{ max_score }}.</p>
+    <p class="muted small mt">Scores are added once a day has ended and been scored (12 am Eastern / 9 pm Pacific). Players who hide in their account settings aren’t listed. The daily max is {{ max_score }}.</p>
   {% else %}
     <div class="card empty">
-      {% if period == "daily" %}Nobody’s finished this day’s set yet.{% else %}Nothing here yet.{% endif %}
+      {% if period == "daily" %}No scores for this day.{% else %}Nothing here yet.{% endif %}
       {% if country %}<br>Try “All countries”.{% endif %}
     </div>
   {% endif %}

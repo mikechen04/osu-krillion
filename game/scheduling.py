@@ -1,34 +1,19 @@
-"""Helpers for scheduling daily sets and inspecting rarities (staff + admin)."""
+"""Putting approved questions on days. Nobody schedules by hand: when a day needs questions,
+the oldest approved ones that haven't been used yet are dropped into its empty slots."""
 
 from datetime import date, timedelta
 
 from django.conf import settings
-from django.db.models import Prefetch
+from django.db import IntegrityError, transaction
 
-from . import clock, scoring
-from .models import AcceptedAnswer, Question
-from .tiers import tier_info
+from . import clock
+from .models import Question
 
-
-def questions_for_day(day: date):
-    return (
-        Question.objects.filter(date=day)
-        .prefetch_related(
-            Prefetch("answers", queryset=AcceptedAnswer.objects.order_by("text")),
-        )
-        .order_by("position")
-    )
+MIN_POOL = 3  # a question needs at least this many accepted answers before it can go live
 
 
-def day_slots(day: date) -> list[dict]:
-    """Five slots for a UTC day: filled question or empty placeholder."""
-    by_pos = {q.position: q for q in questions_for_day(day)}
-    n = settings.QUESTIONS_PER_DAY
-    return [{"position": p, "question": by_pos.get(p)} for p in range(1, n + 1)]
-
-
-def day_ready(day: date) -> bool:
-    return Question.objects.filter(date=day).count() >= settings.QUESTIONS_PER_DAY
+def _usable():
+    return Question.objects.filter(status=Question.Status.APPROVED, date__isnull=True)
 
 
 def free_positions(day: date) -> list[int]:
@@ -36,83 +21,54 @@ def free_positions(day: date) -> list[int]:
     return [p for p in range(1, settings.QUESTIONS_PER_DAY + 1) if p not in used]
 
 
-def draft_pool():
-    return (
-        Question.objects.filter(date__isnull=True)
-        .prefetch_related("answers")
-        .order_by("id")
-    )
-
-
-def schedule_drafts(draft_ids, start_day: date | None = None) -> tuple[int, int]:
-    """Place drafts (with at least one accepted answer) into the next open slots.
-    Returns (placed, skipped)."""
-    n = settings.QUESTIONS_PER_DAY
-    drafts = list(
-        Question.objects.filter(pk__in=draft_ids, date__isnull=True)
-        .prefetch_related("answers")
-        .order_by("id")
-    )
-    day = start_day or (clock.today() + timedelta(days=1))
-    placed = 0
-    skipped = 0
-    for question in drafts:
-        if not question.answers.exists():
-            skipped += 1
-            continue
-        while True:
-            free = free_positions(day)
-            if free:
-                question.date, question.position = day, free[0]
-                question.save(update_fields=["date", "position"])
-                placed += 1
-                break
-            day += timedelta(days=1)
-    return placed, skipped
-
-
-def fill_day_from_drafts(day: date, draft_ids: list[int] | None = None) -> tuple[int, int]:
-    """Fill only empty slots on `day`. If draft_ids is None, take the oldest drafts."""
+def ensure_day(day: date) -> int:
+    """Fill empty slots on `day` from the approved queue. Returns how many were placed."""
     free = free_positions(day)
     if not free:
-        return 0, 0
-    qs = Question.objects.filter(date__isnull=True).prefetch_related("answers").order_by("id")
-    if draft_ids is not None:
-        wanted = set(draft_ids)
-        qs = [q for q in qs if q.pk in wanted]
-    else:
-        qs = list(qs)
+        return 0
     placed = 0
-    skipped = 0
-    for question in qs:
+    for question in _usable().prefetch_related("answers").order_by("created_at", "id"):
         if not free:
             break
-        if not question.answers.exists():
-            skipped += 1
+        if question.answers.count() < MIN_POOL:
             continue
-        question.date, question.position = day, free.pop(0)
-        question.save(update_fields=["date", "position"])
+        try:
+            with transaction.atomic():
+                question.date, question.position = day, free[0]
+                question.save(update_fields=["date", "position"])
+        except IntegrityError:  # another request took that slot first
+            question.date = question.position = None
+            free = free_positions(day)
+            continue
+        free.pop(0)
         placed += 1
-    return placed, skipped
+    return placed
 
 
-def answer_rarity_rows(question: Question) -> list[dict]:
-    counts, total = scoring.answer_counts(question.pk)
-    rows = []
-    for answer in question.answers.all():
-        plays = counts.get(answer.pk, 0)
-        live = tier_info(scoring.effective_tier(answer.seed_tier, plays, total))
-        seed = tier_info(answer.seed_tier)
-        share = (plays / total) if total else None
-        rows.append(
-            {
-                "answer": answer,
-                "plays": plays,
-                "share": share,
-                "pct": round(100 * share) if share is not None else None,
-                "seed": seed,
-                "live": live,
-            }
-        )
-    rows.sort(key=lambda r: (-r["live"].level, r["answer"].text.lower()))
-    return rows, total
+def ensure_upcoming(days: int = 2) -> None:
+    """Today plus the next few days, so the staff page can say how far ahead the queue reaches."""
+    start = clock.today()
+    for offset in range(days):
+        ensure_day(start + timedelta(days=offset))
+
+
+def queue_size() -> int:
+    """Approved questions not yet placed on a day."""
+    return _usable().count()
+
+
+def days_covered() -> int:
+    """How many full days (from today on) are already filled or can be filled from the queue."""
+    n = settings.QUESTIONS_PER_DAY
+    today = clock.today()
+    placed = Question.objects.filter(date__gte=today, status=Question.Status.APPROVED).count()
+    return (placed + queue_size()) // n
+
+
+def next_unfilled_day() -> date:
+    day = clock.today()
+    for _ in range(366):
+        if free_positions(day):
+            return day
+        day += timedelta(days=1)
+    return day

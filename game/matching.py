@@ -1,10 +1,22 @@
-"""Answer normalising and matching (aliases + small-typo forgiveness)."""
+"""Answer normalising and matching.
+
+A typed answer is snapped to the closest accepted answer in the question's pool (exact spelling,
+alias, small typo, or a clear near-match). Anything that is not clearly close to one answer is
+rejected, so far-fetched guesses never get credited.
+"""
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 MAX_ANSWER_LEN = 100
 _LEADING_ARTICLE = re.compile(r"^(the|a|an)\s+")
+
+# "Closest answer" stage: how similar (0-1) a guess must be to a pool entry, and how much
+# better than the runner-up it has to be, before we snap to it.
+CLOSE_RATIO = 0.84
+CLOSE_MARGIN = 0.06
+CLOSE_MIN_LEN = 5
 
 
 def normalize(text: str) -> str:
@@ -47,12 +59,37 @@ def allowed_typos(target: str) -> int:
     return 1 if len(target) <= 8 else 2
 
 
+def _closest(key: str, answers):
+    """Best fuzzy candidate by similarity, or None if nothing is clearly closest."""
+    if len(key) < CLOSE_MIN_LEN or key.isdigit():
+        return None
+    scores: dict[int, tuple[float, object]] = {}
+    for answer in answers:
+        for target in answer.match_keys:
+            if len(target) < CLOSE_MIN_LEN or target.isdigit():
+                continue
+            if abs(len(target) - len(key)) > max(4, len(target) // 2):
+                continue
+            ratio = SequenceMatcher(None, key, target).ratio()
+            if ratio > scores.get(answer.pk, (0.0, None))[0]:
+                scores[answer.pk] = (ratio, answer)
+    if not scores:
+        return None
+    ranked = sorted(scores.values(), key=lambda item: -item[0])
+    best_ratio, best = ranked[0]
+    if best_ratio < CLOSE_RATIO:
+        return None
+    if len(ranked) > 1 and best_ratio - ranked[1][0] < CLOSE_MARGIN:
+        return None
+    return best
+
+
 def match_answer(raw: str, answers):
     """Return (matched_answer_or_None, normalised_text).
 
     `answers` need `.pk` and `.match_keys` (compact forms of the answer and its aliases).
-    Exact matches win. Otherwise a typo match only counts if exactly one answer is
-    the closest, so a vague guess can never be credited to the wrong answer."""
+    Exact matches win. Then a typo match, which only counts if exactly one answer is the
+    closest. Then a clear near-match by overall similarity. Otherwise None (rejected)."""
     normalized = normalize(raw)
     key = normalized.replace(" ", "")
     if not key:
@@ -81,4 +118,7 @@ def match_answer(raw: str, answers):
 
     if best is not None and len(best_answers) == 1:
         return by_pk[next(iter(best_answers))], normalized
-    return None, normalized
+    if best is not None:
+        return None, normalized  # tied typo between two answers: do not guess
+
+    return _closest(key, answers), normalized

@@ -8,8 +8,9 @@ from django.shortcuts import redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET
 
-from game import clock, leaderboard, services
+from game import clock, leaderboard, services, settlement, submissions
 from game.models import Attempt
+from game.tiers import TIERS
 
 from .forms import SuggestionForm
 from .models import Suggestion
@@ -17,6 +18,7 @@ from .ratelimit import allow, client_ip
 
 
 def home(request):
+    settlement.kick()
     today = clock.today()
     ready = services.todays_questions(today) is not None
     cta = "login"
@@ -31,8 +33,14 @@ def home(request):
         my_attempt = attempt
     else:
         my_attempt = None
-    top = leaderboard.build("daily", day=today, me=request.user)["rows"][:5]
-    return render(request, "core/home.html", {"ready": ready, "cta": cta, "my_attempt": my_attempt, "top": top})
+    last_day = today - timedelta(days=1)  # scores only exist once a day has been scored
+    top = leaderboard.build("daily", day=last_day, me=request.user)["rows"][:5]
+    reveal = services.pending_reveal(request.user)
+    return render(
+        request,
+        "core/home.html",
+        {"ready": ready, "cta": cta, "my_attempt": my_attempt, "top": top, "last_day": last_day, "reveal": reveal, "tiers": [t for t in TIERS.values() if t.level]},
+    )
 
 
 @login_required
@@ -47,12 +55,13 @@ def suggest(request):
         elif left == 0:
             messages.error(request, f"You can send {settings.SUGGESTIONS_PER_DAY} suggestions per day. Try again tomorrow.")
         elif form.is_valid():
-            Suggestion.objects.create(
+            suggestion = Suggestion.objects.create(
                 user=request.user,
                 text=form.cleaned_data["text"],
                 examples=form.cleaned_data["examples"],
             )
-            messages.success(request, "Thanks! Your suggestion is in the review queue. Nothing is published automatically.")
+            submissions.question_from_suggestion(suggestion)
+            messages.success(request, "Thanks! Your question is waiting for a moderator to review it.")
             return redirect("suggest")
 
     mine = Suggestion.objects.filter(user=request.user)[:10]
@@ -65,7 +74,7 @@ def not_found(request, exception=None):
 
 @require_GET
 def robots(request):
-    body = f"User-agent: *\nDisallow: /{settings.ADMIN_URL}\nDisallow: /staff/\nDisallow: /api/\nDisallow: /account/\n"
+    body = f"User-agent: *\nDisallow: /{settings.ADMIN_URL}\nDisallow: /staff/\nDisallow: /internal/\nDisallow: /api/\nDisallow: /account/\n"
     return HttpResponse(body, content_type="text/plain")
 
 

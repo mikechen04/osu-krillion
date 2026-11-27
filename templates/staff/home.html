@@ -1,139 +1,119 @@
 {% extends "base.html" %}
-{% block title %}Staff | osu! trivia{% endblock %}
-{% block description %}Staff tools for daily sets, drafts and rarities.{% endblock %}
+{% block title %}Staff | osu!krillion{% endblock %}
+{% block description %}Approve or deny questions.{% endblock %}
 {% block content %}
 <div class="wrap section staff">
   <h1>Staff</h1>
 
-  {% include "staff/_tabs.html" with tab="home" %}
+  {% include "staff/_tabs.html" %}
 
   <p class="staff-intro">
-    You’re signed in as
-    <span class="pill {% if role == 'admin' %}pill--admin{% else %}pill--mod{% endif %}">{% if role == "admin" %}admin{% else %}moderator{% endif %}</span>.
-    Mods schedule questions and review suggestions{% if is_site_admin %}; admins also manage the team{% endif %}.
+    {% if show == "pending" %}
+      Approve the questions you want players to see, or deny the rest. Open one to fix its wording or answer pool first.
+      Nothing about rarity is set here: after each day, the AI looks at what players answered and works it out.
+    {% elif show == "approved" %}
+      Approved questions are used automatically, oldest first, three a day.
+    {% else %}
+      Denied questions. You can send one back to review.
+    {% endif %}
   </p>
 
+  {% if show == "pending" or show == "approved" %}
   <div class="staff-stats" role="list">
     <div class="staff-stat" role="listitem">
-      <span class="staff-stat__label">Today, {{ today|date:"Y-m-d" }}</span>
-      <span class="staff-stat__value {% if today_ready %}is-ok{% else %}is-warn{% endif %}">{% if today_ready %}ready{% else %}incomplete{% endif %}</span>
+      <span class="staff-stat__label">Waiting in queue</span>
+      <span class="staff-stat__value">{{ queue }}</span>
     </div>
     <div class="staff-stat" role="listitem">
-      <span class="staff-stat__label">Tomorrow</span>
-      <span class="staff-stat__value {% if tomorrow_ready %}is-ok{% else %}is-warn{% endif %}">{% if tomorrow_ready %}ready{% else %}{{ tomorrow_free|length }} open{% endif %}</span>
+      <span class="staff-stat__label">Days covered</span>
+      <span class="staff-stat__value {% if days_covered >= 2 %}is-ok{% else %}is-warn{% endif %}">{{ days_covered }}</span>
     </div>
     <div class="staff-stat" role="listitem">
-      <span class="staff-stat__label">Drafts</span>
-      <span class="staff-stat__value">{{ draft_total }}</span>
+      <span class="staff-stat__label">Scoring AI</span>
+      <span class="staff-stat__value {% if llm_ready %}is-ok{% else %}is-warn{% endif %}">{% if llm_ready %}on{% else %}no key{% endif %}</span>
     </div>
     <div class="staff-stat" role="listitem">
-      <span class="staff-stat__label">Pending suggestions</span>
-      <span class="staff-stat__value">{{ pending_suggestions }}</span>
+      <span class="staff-stat__label">Last scored</span>
+      <span class="staff-stat__value">{% if results %}{{ results.0.date|date:"M j" }}{% else %}never{% endif %}</span>
     </div>
   </div>
+  {% endif %}
 
-  <div class="staff-grid">
-    <div class="staff-main">
-      <section class="staff-card">
-        <header class="staff-card__head">
-          <h2>Review suggestions</h2>
-        </header>
-        {% if pending_list %}
-        <ul class="suggest-queue">
-          {% for s in pending_list %}
-          <li class="suggest-item">
-            <div class="suggest-item__body">
-              <p class="suggest-item__prompt">{{ s.text }}</p>
-              <p class="suggest-item__meta">{{ s.user.display_name|default:"someone" }}, {{ s.created_at|date:"Y-m-d H:i" }} UTC</p>
-              {% if s.example_list %}
-              <p class="suggest-item__examples">
-                <span class="suggest-item__examples-label">examples</span>
-                {% for ex in s.example_list %}<span class="alias-chip">{{ ex }}</span>{% endfor %}
-              </p>
-              {% endif %}
-            </div>
-            <div class="suggest-actions">
-              <form method="post" action="{% url 'staff_review_suggestion' pk=s.pk %}">{% csrf_token %}
-                <button class="btn btn--pink btn--sm" name="action" value="approve" type="submit">Approve</button>
-              </form>
-              <form method="post" action="{% url 'staff_review_suggestion' pk=s.pk %}">{% csrf_token %}
-                <button class="btn btn--ghost btn--sm" name="action" value="reject" type="submit">Reject</button>
-              </form>
-            </div>
-          </li>
-          {% endfor %}
-        </ul>
-        {% if pending_suggestions > pending_list|length %}
-        <p class="staff-footnote">Showing {{ pending_list|length }} of {{ pending_suggestions }}.</p>
-        {% endif %}
-        {% else %}
-        <p class="staff-empty">No pending suggestions.</p>
-        {% endif %}
-      </section>
-
-      <section class="staff-card">
-        <header class="staff-card__head">
-          <h2>Today, {{ today|date:"Y-m-d" }} UTC</h2>
-          {% if today_ready %}<span class="pill pill--ok">ready</span>{% else %}<span class="pill pill--warn">incomplete</span>{% endif %}
-        </header>
-        {% include "staff/_day_slots.html" with slots=today_slots compact=True %}
-        <p class="staff-footnote"><a href="{% url 'staff_day' day=today %}">Open today with rarities</a></p>
-      </section>
-
-      <section class="staff-card">
-        <header class="staff-card__head">
-          <h2>Tomorrow, {{ tomorrow|date:"Y-m-d" }} UTC</h2>
-          {% if tomorrow_ready %}<span class="pill pill--ok">ready</span>{% else %}<span class="pill pill--warn">{{ tomorrow_free|length }} open</span>{% endif %}
-        </header>
-        {% include "staff/_day_slots.html" with slots=tomorrow_slots compact=True %}
-        <p class="staff-footnote"><a href="{% url 'staff_day' day=tomorrow %}">Open tomorrow with rarities</a></p>
-      </section>
-    </div>
-
-    <aside class="staff-side">
-      <section class="staff-card">
-        <header class="staff-card__head">
-          <h2>Schedule into tomorrow</h2>
-        </header>
-        <p class="staff-help">Pick drafts that already have accepted answers. Empty tomorrow slots fill first; leftovers spill to the next open days.</p>
-        {% if drafts %}
-        <form method="post" action="{% url 'staff_schedule_tomorrow' %}" class="staff-form">
-          {% csrf_token %}
-          <ul class="draft-list">
-            {% for q in drafts %}
-            <li class="{% if not q.answers.exists %}is-disabled{% endif %}">
-              <label class="draft-check">
-                <input type="checkbox" name="draft_ids" value="{{ q.pk }}" {% if not q.answers.exists %}disabled{% endif %}>
-                <span class="draft-check__text">
-                  <span class="draft-check__prompt">{{ q.prompt }}</span>
-                  <span class="draft-check__meta">{% if q.answers.exists %}{{ q.answers.count }} answer{{ q.answers.count|pluralize }}{% else %}no answers yet{% endif %}</span>
-                </span>
-              </label>
-            </li>
-            {% endfor %}
-          </ul>
-          {% if draft_total > drafts|length %}
-          <p class="staff-footnote">Showing {{ drafts|length }} of {{ draft_total }} drafts.</p>
+  <section class="staff-card">
+    {% if cards %}
+    <ul class="suggest-queue review-list">
+      {% for c in cards %}
+      <li class="suggest-item">
+        <div class="suggest-item__body">
+          <p class="suggest-item__prompt"><a href="{% url 'staff_question_edit' pk=c.q.pk %}">{{ c.q.prompt }}</a></p>
+          <p class="suggest-item__meta">
+            {% if c.q.source == "player" %}suggested by {{ c.q.submitted_by.display_name|default:"a player" }}{% elif c.q.source == "generated" %}starter question{% elif c.q.submitted_by %}added by {{ c.q.submitted_by.display_name }}{% else %}staff{% endif %}
+            · {{ c.size }} answer{{ c.size|pluralize }} · {{ c.state }}
+          </p>
+          {% if c.preview %}
+          <p class="suggest-item__examples">
+            {% for a in c.preview %}<span class="alias-chip">{{ a }}</span>{% endfor %}{% if c.more %}<span class="muted small"> +{{ c.more }} more</span>{% endif %}
+          </p>
+          {% else %}
+          <p class="staff-help">No answers yet. Open it to add some.</p>
           {% endif %}
-          <button type="submit" class="btn btn--pink">Schedule selected</button>
-        </form>
-        {% else %}
-        <p class="staff-empty">No drafts. <a href="{{ admin_root }}game/question/add/">Add a question</a> or approve a suggestion.</p>
-        {% endif %}
-      </section>
+        </div>
+        <div class="suggest-actions">
+          {% if show == "pending" %}
+          <form method="post" action="{% url 'staff_decide' pk=c.q.pk %}">{% csrf_token %}<input type="hidden" name="show" value="pending">
+            <button class="btn btn--pink btn--sm" name="action" value="approve" type="submit">Approve</button></form>
+          <form method="post" action="{% url 'staff_decide' pk=c.q.pk %}">{% csrf_token %}<input type="hidden" name="show" value="pending">
+            <button class="btn btn--ghost btn--sm" name="action" value="deny" type="submit">Deny</button></form>
+          {% elif show == "approved" %}
+          <form method="post" action="{% url 'staff_decide' pk=c.q.pk %}">{% csrf_token %}<input type="hidden" name="show" value="approved">
+            <button class="btn btn--ghost btn--sm" name="action" value="deny" type="submit">Deny</button></form>
+          {% else %}
+          <form method="post" action="{% url 'staff_decide' pk=c.q.pk %}">{% csrf_token %}<input type="hidden" name="show" value="denied">
+            <button class="btn btn--ghost btn--sm" name="action" value="reopen" type="submit">Back to review</button></form>
+          {% endif %}
+          <a class="btn btn--ghost btn--sm" href="{% url 'staff_question_edit' pk=c.q.pk %}">Edit</a>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% if page.has_other_pages %}
+    <p class="staff-footnote">
+      {% if page.has_previous %}<a href="?show={{ show }}&amp;page={{ page.previous_page_number }}">Previous</a>{% endif %}
+      Page {{ page.number }} of {{ page.paginator.num_pages }}
+      {% if page.has_next %}<a href="?show={{ show }}&amp;page={{ page.next_page_number }}">Next</a>{% endif %}
+    </p>
+    {% endif %}
+    {% else %}
+    <p class="staff-empty">{% if show == "pending" %}Nothing to review right now.{% elif show == "approved" %}No approved questions yet.{% else %}Nothing denied.{% endif %}</p>
+    {% endif %}
+  </section>
 
-      <section class="staff-card">
-        <header class="staff-card__head">
-          <h2>Shortcuts</h2>
-        </header>
-        <ul class="staff-links">
-          <li><a href="{{ admin_root }}game/question/?when=today">Questions for today</a></li>
-          <li><a href="{{ admin_root }}game/question/?when=draft">Draft questions</a></li>
-          <li><a href="{{ admin_root }}game/question/add/">Add question</a></li>
-          {% if is_site_admin %}<li><a href="{% url 'staff_team' %}">Manage team</a></li>{% endif %}
-        </ul>
-      </section>
-    </aside>
-  </div>
+  {% if can_score and score_days and show != "denied" %}
+  <section class="staff-card">
+    <header class="staff-card__head"><h2>Calculate scores</h2></header>
+    <p class="staff-hint">Scores are worked out by themselves at 9pm PST / 12am EST. Use this to do it right now, or if the AI failed. “With AI” counts everyone's answers and then lets the AI adjust a rarity by one step. “Without AI” uses the counts only. Players can open their results as soon as it finishes. A day that is still being played will be closed for anyone mid-question.</p>
+    <form method="post" action="{% url 'staff_settle' %}" class="staff-score">{% csrf_token %}
+      <label for="score-day">Day</label>
+      <select id="score-day" name="day">
+        {% for d in score_days %}<option value="{{ d.date|date:'Y-m-d' }}">{{ d.date|date:"D, M j" }}: {{ d.players }} player{{ d.players|pluralize }}, {{ d.state }}</option>{% endfor %}
+      </select>
+      <div class="staff-score__buttons">
+        <button class="btn btn--pink btn--sm" type="submit" name="mode" value="ai">Calculate with AI</button>
+        <button class="btn btn--ghost btn--sm" type="submit" name="mode" value="rules">Calculate without AI</button>
+      </div>
+    </form>
+  </section>
+  {% endif %}
+
+  {% if results and show != "denied" %}
+  <section class="staff-card">
+    <header class="staff-card__head"><h2>Recently scored days</h2></header>
+    <ul class="staff-links">
+      {% for r in results %}
+      <li>{{ r.date|date:"D, M j" }}: {{ r.players }} player{{ r.players|pluralize }}, {% if r.status == "done" %}scored with {% if r.method == "llm" %}AI{% elif r.note == "nothing_to_compare" %}the rules (nothing for the AI to compare){% elif r.note == "ai_failed" %}the rules (the AI didn't answer){% elif r.note == "no_key" %}the rules (no AI key){% else %}the plain rules{% endif %}{% else %}scoring now{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
 </div>
 {% endblock %}

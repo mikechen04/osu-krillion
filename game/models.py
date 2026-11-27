@@ -15,11 +15,22 @@ class Question(models.Model):
         null=True,
         blank=True,
         db_index=True,
-        help_text="UTC day this question is played. Leave empty to keep it as an unscheduled draft.",
+        help_text="Day this question is played (12 am Eastern to 12 am Eastern). Leave empty to keep it as an unscheduled draft.",
     )
-    position = models.PositiveSmallIntegerField(null=True, blank=True, help_text="1-5, order within the day.")
+    position = models.PositiveSmallIntegerField(null=True, blank=True, help_text="Slot within the day (1–N).")
     notes = models.TextField(blank=True, help_text="Internal notes. Never shown to players.")
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Waiting for review"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Denied"
+
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.APPROVED, db_index=True)
+    source = models.CharField(max_length=12, blank=True, help_text="staff, player or generated. Internal.")
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
 
     class Meta:
         ordering = ["-date", "position", "id"]
@@ -36,7 +47,7 @@ class Question(models.Model):
 
     def clean(self):
         if self.date and not self.position:
-            raise ValidationError({"position": "A scheduled question needs a position (1-5)."})
+            raise ValidationError({"position": f"A scheduled question needs a position (1-{settings.QUESTIONS_PER_DAY})."})
         if self.position and not (1 <= self.position <= settings.QUESTIONS_PER_DAY):
             raise ValidationError({"position": f"Position must be 1-{settings.QUESTIONS_PER_DAY}."})
         if self.position and not self.date:
@@ -65,8 +76,11 @@ class AcceptedAnswer(models.Model):
     seed_tier = models.PositiveSmallIntegerField(
         choices=TIER_CHOICES,
         default=3,
-        help_text="Starting rarity. Replaced by real player data as answers come in.",
+        help_text="Unused. Rarity is worked out from what players answer, at the end of the day.",
     )
+    # Filled in when the day is settled: how many players gave this answer, and the final tier.
+    plays = models.PositiveIntegerField(default=0, editable=False)
+    final_tier = models.PositiveSmallIntegerField(null=True, blank=True, editable=False)
     match_keys = models.JSONField(default=list, editable=False)
 
     class Meta:
@@ -86,8 +100,8 @@ class AcceptedAnswer(models.Model):
 
 class AttemptQuerySet(models.QuerySet):
     def complete(self):
-        """Attempts that count for leaderboards/share pages: finished, or from a day that has ended."""
-        return self.filter(Q(finished_at__isnull=False) | Q(date__lt=clock.today()))
+        """Attempts that count for leaderboards/share pages: their day has been scored."""
+        return self.filter(settled=True)
 
 
 class Attempt(models.Model):
@@ -98,6 +112,8 @@ class Attempt(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     score = models.PositiveSmallIntegerField(default=0)
+    settled = models.BooleanField(default=False, db_index=True, help_text="True once the day has been scored.")
+    revealed_at = models.DateTimeField(null=True, blank=True, help_text="When the player watched their results.")
 
     objects = AttemptQuerySet.as_manager()
 
@@ -123,6 +139,7 @@ class Response(models.Model):
     tier = models.PositiveSmallIntegerField(default=0)
     points = models.PositiveSmallIntegerField(default=0)
     timed_out = models.BooleanField(default=False)
+    rejects = models.PositiveSmallIntegerField(default=0, help_text="Answers turned away as not in the answer pool.")
 
     class Meta:
         constraints = [
@@ -134,3 +151,25 @@ class Response(models.Model):
     @property
     def tier_info(self):
         return tier_info(self.tier)
+
+
+class DayResult(models.Model):
+    """One row per scored day. Creating it is how a worker claims the day, so it is only scored once."""
+
+    class Status(models.TextChoices):
+        RUNNING = "running", "Running"
+        DONE = "done", "Done"
+
+    date = models.DateField(unique=True)
+    status = models.CharField(max_length=8, choices=Status.choices, default=Status.RUNNING)
+    started_at = models.DateTimeField(auto_now_add=True)
+    settled_at = models.DateTimeField(null=True, blank=True)
+    players = models.PositiveIntegerField(default=0)
+    method = models.CharField(max_length=12, blank=True, help_text="llm or rules")
+    note = models.CharField(max_length=300, blank=True)
+
+    class Meta:
+        ordering = ["-date"]
+
+    def __str__(self) -> str:
+        return f"{self.date} {self.status}"

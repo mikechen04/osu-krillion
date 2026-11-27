@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}{% if question %}Edit question{% else %}Add question{% endif %} | Staff | osu!krillion{% endblock %}
+{% block description %}Write a question and its answer pool.{% endblock %}
+{% block content %}
+<div class="wrap section staff">
+  <h1>{% if question %}Edit question{% else %}Add question{% endif %}</h1>
+
+  {% include "staff/_tabs.html" %}
+
+  <p class="staff-intro">
+    Write the question, then list every answer a player could reasonably give, one per line. A big pool is good:
+    players can only score with an answer in it. Put other spellings after a <code>|</code>, separated by commas.
+    You never set rarity: it comes from what players actually answer.
+    {% if question %}<br><span class="muted">Status: {{ state }}.</span>{% endif %}
+  </p>
+
+  <section class="staff-card">
+    <form method="post" class="staff-form q-form" data-ai-answers-url="{% url 'staff_ai_answers' %}">
+      {% csrf_token %}
+      {% if form.non_field_errors %}<ul class="errorlist">{{ form.non_field_errors }}</ul>{% endif %}
+
+      <div class="field">
+        <label for="{{ form.prompt.id_for_label }}">Question</label>
+        {{ form.prompt }}
+        {% if form.prompt.errors %}<ul class="errorlist">{{ form.prompt.errors }}</ul>{% endif %}
+      </div>
+
+      <div class="field">
+        <label for="{{ form.hint.id_for_label }}">Hint <span class="muted">(optional)</span></label>
+        {{ form.hint }}
+      </div>
+
+      <div class="q-form__answers-head">
+        <div>
+          <h2 class="q-form__answers-title">Answer pool</h2>
+          <p class="staff-help"><span data-pool-count>0</span> answers. Example: <code>Hidden | HD</code></p>
+        </div>
+        <div class="q-form__ai">
+          <button type="button" class="btn btn--ghost btn--sm" data-ai-answers>Add more with AI</button>
+        </div>
+      </div>
+      <p class="staff-help" data-ai-answers-status hidden></p>
+
+      <div class="field">
+        <label class="vh" for="{{ form.pool.id_for_label }}">Answer pool</label>
+        {{ form.pool }}
+        {% if form.pool.errors %}<ul class="errorlist">{{ form.pool.errors }}</ul>{% endif %}
+      </div>
+
+      {% if played %}
+      <details class="staff-played">
+        <summary>How this question played ({{ played|length }} answers given)</summary>
+        <ul class="staff-links">
+          {% for a in played %}<li>{{ a.text }}: {{ a.plays }} player{{ a.plays|pluralize }}{% if a.final_tier %}, tier {{ a.final_tier }}{% endif %}</li>{% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+
+      <div class="staff-actions">
+        {% if not question or question.status != "approved" %}
+        <button type="submit" class="btn btn--pink" name="action" value="approve">Save &amp; approve</button>
+        {% endif %}
+        <button type="submit" class="btn {% if question and question.status == 'approved' %}btn--pink{% endif %}" name="action" value="save">Save</button>
+        {% if question and question.status != "rejected" %}
+        <button type="submit" class="btn btn--ghost" name="action" value="deny" formnovalidate>Deny</button>
+        {% endif %}
+        <a class="btn btn--ghost" href="{% url 'staff_home' %}">Cancel</a>
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{% static 'js/staff_question.js' %}" defer></script>
+{% endblock %}

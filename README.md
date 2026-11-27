@@ -1,6 +1,6 @@
-# osu! trivia
+# osu!krillion
 
-A daily trivia game for the osu! community. Five open-ended questions, one attempt a day, and the rarer your valid answer, the more it scores. Unofficial fan project, **not affiliated with ppy / osu!**.
+A daily trivia game for the osu! community. Three open-ended questions a day, one attempt, and the rarer your answer compared with everyone else's, the more it scores. Unofficial fan project, **not affiliated with ppy / osu!**.
 
 Stack: Django 5 · server-rendered pages + small vanilla JS · SQLite locally / Postgres in production · WhiteNoise · gunicorn · Dockerfile for Cloud Run.
 
@@ -11,14 +11,14 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env            # DEBUG=1 and DEV_LOGIN=1 are on by default
 python manage.py migrate
-python manage.py seed_demo      # schedules 5 demo questions for today (UTC)
+python manage.py seed_demo      # a few demo days of questions
 python manage.py runserver
 ```
 
 Open http://localhost:8000, click **Sign in**, then **Developer sign-in (local only)** to become a fake player (tick "admin" to get `/admin/`). Dev sign-in does not exist when `DEBUG` is off.
 
 ```bash
-python manage.py test           # 93 tests
+python manage.py test           # full suite
 ```
 
 ## Real osu! sign-in
@@ -28,28 +28,30 @@ python manage.py test           # 93 tests
 3. Put the id/secret in `.env` as `OSU_CLIENT_ID` / `OSU_CLIENT_SECRET`. The secret is only ever read server-side; the app requests the `identify` scope only and discards the token right after reading your profile.
 4. Make yourself admin: add your osu! user id to `ADMIN_OSU_IDS`, or run `python manage.py make_admin <id or username>` after signing in once.
 
-## Adding questions (admin)
 
-`/admin/` → **Questions** → Add. Set the prompt, then add **accepted answers** with optional **aliases** (one per line) and a **seed tier** 1–5. Give it a **date** (UTC) and **position** 1–5. A day is playable only when all 5 slots are filled. Questions without a date are drafts. The list page has an action to drop selected drafts into the next open slots.
+## Questions and review (Staff)
 
-Bulk import (e.g. an LLM-drafted pack): `python manage.py import_questions pack.json --schedule-from 2026-12-01`. See `game/fixtures/demo_questions.json` for the format. **The demo questions are placeholders. Review the answers and tiers before launch.**
+`/staff/` is a review queue: **Approve**, **Deny** or **Edit** each question, plus **New question**. Each question has an *answer pool* (`Answer | alias, alias`, one per line). Nobody sets rarities by hand. Approved questions with at least 3 answers are dropped into upcoming days automatically (3 per day). Player suggestions arrive in the same queue.
 
-Suggestions land in **Core → Suggestions**. *Approve* creates an unscheduled draft question (you still add tiers and a date); *Reject* closes it. Nothing is ever auto-published.
+`python manage.py seed_questions` adds 50 ready-made questions (with big pools) as **pending**; add `--expand` to grow pools with the AI. `import_questions pack.json` is still there for bulk packs.
+
+Only the owner (osu! id `9632648`, "soft kitten"; override with `OWNER_OSU_IDS`) sees **Team** to add or remove moderators.
 
 ## How scoring works
 
-- Tiers (0 + five): Miss 0 · Osu Chud 10 · Average Player 30 · Mechanically Gifted 60 · Genetics Abuser 85 · Veiny Zany 100 (`game/tiers.py`). Max 500/day.
-- Each accepted answer starts at its seed tier. After `BLEND_MIN_PLAYS` (30) valid answers on a question the real share of each answer is blended in, and from `BLEND_FULL_PLAYS` (300) it decides alone (`game/scoring.py`). Points are locked when the player answers.
-- Matching (`game/matching.py`): case, accents, punctuation and spaces are ignored; aliases match; typos are forgiven (1 edit for 5–8 letters, 2 for longer; answers of ≤4 letters and numbers must be exact); if a typo is equally close to two answers it is rejected.
-- Timer: the server stamps `served_at` when a question is started and only accepts answers up to 25 s + 1.5 s network grace. Reloading the page can't reset it. Answers lock with a compare-and-set update, so replays and double submits are rejected.
-- Leaderboards count finished sets (and abandoned sets once their day has ended). Players can hide themselves in account settings.
-
+- Players never see their score while playing. Each answer is snapped to the closest answer in the pool; anything too far-fetched is rejected (up to `MAX_REJECTS` tries while the 25 s clock keeps running).
+- When the day ends (12 am Eastern = 9 pm Pacific, set by `GAME_TIME_ZONE`) it is **settled** (`game/settlement.py`): answers are counted across all players, rarity tiers are worked out from how common each answer was, and an LLM pass (Groq via `LLM_*`) may nudge a tier by one step (falls back to plain rules without a key). Tiers and points: `game/tiers.py` (Miss 0 · Osu Chud 10 · Average Player 30 · Mechanically Gifted 60 · Genetics Abuser 85 · Gay 100). Max 300/day.
+- Players then step through a question-by-question reveal on `/results/` (the avatar climbs for each question).
+- Settling starts on its own at that moment (a once-a-minute check inside the server, plus the first visit afterwards), and can also be triggered explicitly: `python manage.py settle_day [--date YYYY-MM-DD] [--force] [--no-llm]`, or a scheduler hitting `/internal/settle/` with `Authorization: Bearer <SETTLE_TOKEN>` (set `SETTLE_TOKEN` in the environment).
+- Matching (`game/matching.py`): case, accents, punctuation and spaces are ignored; aliases match; typos and near-misses snap to the closest answer; ties or weak matches are rejected.
+- Timer: the server stamps `served_at` when a question is started and only accepts answers up to 25 s + 1.5 s network grace. Answers lock with a compare-and-set update, so replays and double submits are rejected.
+- Leaderboards count settled days. Players can hide themselves in account settings.
 ## Deploy (Cloud Run example)
 
 Needs Postgres (e.g. Cloud SQL) and these env vars: `SECRET_KEY`, `SITE_URL` (https), `DATABASE_URL`, `OSU_CLIENT_ID`, `OSU_CLIENT_SECRET`, `ADMIN_OSU_IDS`, plus optionally `ADMIN_URL`, `CONTACT_EMAIL`, `JURISDICTION`, `EFFECTIVE_DATE`. Keep the secrets in Secret Manager.
 
 ```bash
-gcloud run deploy osu-trivia --source . --region <region> \
+gcloud run deploy osu-krillion --source . --region <region> \
   --set-env-vars SITE_URL=https://your.domain,... --set-secrets SECRET_KEY=...,OSU_CLIENT_SECRET=...
 ```
 

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% load trivia %}
-{% block title %}FAQ | osu! trivia{% endblock %}
+{% block title %}FAQ | osu!krillion{% endblock %}
 {% block content %}
 <div class="narrow section prose">
   <h1>FAQ</h1>
@@ -10,9 +10,10 @@
     <div>
       <ol>
         <li>Sign in with your osu! account.</li>
-        <li>Every day there are 5 open-ended questions, the same for everybody.</li>
+        <li>Every day there are 3 open-ended questions, the same for everybody.</li>
         <li>You get 25 seconds a question. The clock starts when the question shows up, and our server keeps it.</li>
         <li>Type an answer and lock it in. No take-backs, and only one attempt a day.</li>
+        <li>You won’t see how you did. When the day ends (12 am Eastern / 9 pm Pacific) your results are revealed, one question at a time.</li>
       </ol>
     </div>
   </details>
@@ -20,26 +21,27 @@
   <details>
     <summary>How does scoring work?</summary>
     <div>
-      <p>Every question has a hand-picked list of accepted answers. If yours isn’t on it, you get 0. If it is, you score by how rare it is:</p>
+      <p>Every question has a big pool of accepted answers. If yours isn’t close to one of them, you get 0. If it is, you score by how rare it turned out to be among everyone who played that day:</p>
       <div class="table-scroll"><table class="data">
         <thead><tr><th>Tier</th><th>Points</th><th>Feels like</th></tr></thead>
         <tbody>
           <tr><td>osu chud</td><td>10</td><td>Practically everyone says it</td></tr>
           <tr><td>average player</td><td>30</td><td>Pretty common</td></tr>
           <tr><td>mechanically gifted</td><td>60</td><td>Not many go here</td></tr>
-          <tr><td>genetics abuser</td><td>85</td><td>Rare</td></tr>
-          <tr><td>veiny zany</td><td>100</td><td>Hardly anyone thinks of it</td></tr>
+          <tr><td>genetics abuser</td><td>85</td><td>rare</td></tr>
+          <tr><td>gay</td><td>100</td><td>Hardly anyone thinks of it</td></tr>
         </tbody>
       </table></div>
-      <p>The best possible day is 500. Your points are fixed the second you lock an answer in.</p>
+      <p>The best possible day is 300. You don’t see tiers or points while you play. They’re worked out after the day ends, and you watch them appear on the <a href="{% url 'results' %}">results page</a>.</p>
     </div>
   </details>
 
   <details>
     <summary>How is rarity decided?</summary>
     <div>
-      <p>Each accepted answer starts with a tier from whoever wrote the question. Once enough people have played, the real share of players who gave each answer gets blended in: the rarer it turns out to be, the higher its tier. With lots of plays, the players decide alone.</p>
-      <p>When you finish, you can peek at the most popular answers for every question.</p>
+      <p>Nobody sets rarity by hand. When the day is over we count how many players gave each answer. The more people wrote an answer, the more common it is; the fewer, the rarer, and rarer answers score more. An AI then double-checks the tiers and can nudge one by a single step, and answers that lots more people gave can never end up rarer than answers fewer people gave.</p>
+      <p>Because it’s all relative to everyone else, the same answer can score differently on a different day.</p>
+      <p>When you watch your results you can also see what everyone answered.</p>
     </div>
   </details>
 
@@ -47,9 +49,10 @@
     <summary>Why was my answer rejected?</summary>
     <div>
       <ul>
-        <li>It isn’t on the accepted list for that question, even if it feels right. Tell us with the <a href="{% url 'suggest' %}">suggestion form</a> or by email.</li>
-        <li>It was too far from an accepted spelling. We ignore capitals, punctuation and spaces, forgive small typos in longer answers, and accept common nicknames (like “HD” for Hidden). Very short answers have to be exact.</li>
-        <li>Your typo was just as close to two different answers, so we couldn’t tell which one you meant.</li>
+        <li>It isn’t in the answer pool for that question, even if it feels right. Tell us with the <a href="{% url 'suggest' %}">suggestion form</a> or by email.</li>
+        <li>It was too far from any accepted answer. We ignore capitals, punctuation and spaces, snap typos and near-misses to the closest answer in longer words, and accept common nicknames (like “HD” for Hidden). Very short answers have to be exact.</li>
+        <li>It was just as close to two different answers, so we couldn’t tell which one you meant.</li>
+        <li>An answer that isn’t accepted doesn’t cost you the question straight away: you can try again while the timer runs, up to a few times.</li>
         <li>The timer ran out (with a tiny allowance for slow networks), or the answer was empty.</li>
       </ul>
     </div>
@@ -57,12 +60,12 @@
 
   <details>
     <summary>When do new questions appear?</summary>
-    <div><p>Every day at <strong>00:00 UTC</strong>, and the home page has a live countdown. If the day flips while you’re mid-set, you can finish the question you’re on, but you can’t start new ones from the old set.</p></div>
+    <div><p>Every day at <strong>12 am Eastern / 9 pm Pacific</strong>, and the home page has a live countdown. If the day flips while you’re mid-set, you can finish the question you’re on, but you can’t start new ones from the old set.</p></div>
   </details>
 
   <details>
     <summary>Who can see my results?</summary>
-    <div><p>Finished players show up on the leaderboards. Your result page (<code>/u/&lt;username&gt;/&lt;date&gt;</code>) shows only your score and a row of tier colours, never your answers. You can hide yourself from both in your <a href="{% url 'account' %}">account settings</a>.</p></div>
+    <div><p>Scored players show up on the leaderboards. Your result page (<code>/u/&lt;username&gt;/&lt;date&gt;</code>) shows only your score and a row of tier colours, never your answers. You can hide yourself from both in your <a href="{% url 'account' %}">account settings</a>.</p></div>
   </details>
 
   <details id="contact">
@@ -70,6 +73,6 @@
     <div><p>Email <strong>{% placeholder "contact_email" %}</strong>. For privacy requests (access, export, deletion) you can also use the buttons on your <a href="{% url 'account' %}">account page</a>.</p></div>
   </details>
 
-  <div class="callout small serious">osu! trivia is an unofficial fan project and is not affiliated with ppy or osu!.</div>
+  <div class="callout small serious">osu!krillion is an unofficial fan project and is not affiliated with ppy or osu!.</div>
 </div>
 {% endblock %}

@@ -1,6 +1,6 @@
-/* The game screen. All rules (timer, scoring, locking) live on the server; this file only
-   draws the state the server sends and posts answers back. It never sees accepted answers or
-   tiers before you've answered. */
+/* The game screen. All rules (timer, matching, locking) live on the server; this file only
+   draws the state the server sends and posts answers back. It never sees the answer pool, and
+   scores stay hidden until the day has ended (see results.js). */
 (() => {
   "use strict";
   const root = document.getElementById("game");
@@ -11,17 +11,12 @@
     state: root.dataset.stateUrl,
     next: root.dataset.nextUrl,
     answer: root.dataset.answerUrl,
-    board: root.dataset.leaderboardUrl,
+    results: root.dataset.resultsUrl,
   };
-
-  const me = { avatar: root.dataset.avatar || "", name: root.dataset.name || "" };
-  const calm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   let state = null;
   let last = null; // the result of the question you just answered (shown before moving on)
   let timer = null;
-  let reveal = false; // true only right after you lock an answer: plays the climb before the result
-  let stopReveal = null;
 
   // A polite live region for screen readers (kept outside the re-rendered area).
   const live = document.createElement("div");
@@ -73,7 +68,6 @@
   function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
 
   function show(node, focusEl) {
-    if (stopReveal) { stopReveal(); stopReveal = null; }
     stopTimer();
     root.replaceChildren(node);
     if (window.initCountdowns) window.initCountdowns(root);
@@ -92,7 +86,6 @@
   }
 
   async function reload(showQuestionId) {
-    reveal = false;
     state = await api(urls.state);
     last = showQuestionId ? (state.answered.find((a) => a.question_id === showQuestionId) || null) : null;
     render();
@@ -111,7 +104,7 @@
 
   function render() {
     if (!state.ready && state.status === "not_started") return show(screenNotReady());
-    if (last) return show(reveal ? screenReveal() : screenResult());
+    if (last) return show(screenResult());
     switch (state.status) {
       case "active": return screenQuestion();
       case "finished": return show(screenFinal());
@@ -124,7 +117,7 @@
     const wrap = h("div", { class: "dots", role: "img", "aria-label": `Question ${currentPos || state.answered.length} of ${state.total_questions}` });
     for (let p = 1; p <= state.total_questions; p++) {
       const done = state.answered.find((a) => a.position === p);
-      wrap.append(h("span", { class: `dot ${done ? `tier-${done.tier}` : ""} ${p === currentPos ? "is-now" : ""}` }));
+      wrap.append(h("span", { class: `dot ${done ? "is-done" : ""} ${p === currentPos ? "is-now" : ""}` }));
     }
     return wrap;
   }
@@ -147,7 +140,11 @@
     card.append(
       h("h2", null, resuming ? `${state.answered.length} of ${n} done. Ready for the next one?` : "Today’s set"),
       h("p", { class: "muted" }, `${n} questions, ${state.question_seconds} seconds each, one attempt a day.`),
+      h("p", { class: "muted" }, "Think of an answer other people might not. Your score is hidden: after the day ends, answers are ranked by how many players wrote them, and the rarer yours was, the more it’s worth."),
       h("p", { class: "muted" }, "The clock starts the moment a question shows up. Answers lock when you send them, so no take-backs."));
+    if (state.pending_reveal) {
+      card.append(h("p", null, h("a", { href: urls.results }, "Your results from an earlier day are ready to watch")));
+    }
     if (resuming) card.append(dots(0));
     card.append(h("div", { class: "cta row row--center" }, button));
     return card;
@@ -186,10 +183,19 @@
         const data = await api(urls.answer, { question_id: cur.question_id, answer: input.value });
         last = data.result;
         state = data;
-        reveal = !calm;
         render();
       } catch (err) {
         if (err.status === 409) return reload(cur.question_id); // already answered/not started: trust the server
+        if (err.code === "no_match" && (deadline - performance.now()) > 0) {
+          // Not in the pool: the question stays open and the clock keeps running.
+          sending = false;
+          input.readOnly = false;
+          submit.disabled = false;
+          input.select();
+          showError(card, err.message);
+          say(err.message);
+          return;
+        }
         if ((deadline - performance.now()) <= 0) return reload(cur.question_id).catch(() => {});
         sending = false;
         input.readOnly = false;
@@ -216,75 +222,13 @@
     }, 100);
   }
 
-  // The climb: your avatar rises a y-axis of pp (100 points = 1000pp) slowly, then the result shows.
-  // Only transform changes while it plays. Reduced-motion users never see it.
-  function screenReveal() {
-    const r = last;
-    const target = Math.min(1, Math.max(0, Number(r.points) || 0) / 100);
-    const skip = h("button", { class: "btn btn--ghost btn--sm", type: "button", "data-focus": "" }, "Skip");
-    const readout = h("div", { class: "reveal__pp", "aria-hidden": "true" }, "0pp");
-    const grid = h("div", { class: "chart__grid", "aria-hidden": "true" });
-    const rows = [];
-    for (let i = 1; i <= 10; i++) {
-      const row = h("div", { class: "chart__row" }, h("span", { class: "chart__tick" }, `${i * 100}pp`));
-      row.style.bottom = `${i * 10}%`;
-      grid.append(row);
-      rows.push(row);
-    }
-    const bar = h("div", { class: "chart__bar", "aria-hidden": "true" });
-    const face = me.avatar
-      ? h("img", { class: "avatar avatar--md chart__you", src: me.avatar, alt: "", referrerpolicy: "no-referrer" })
-      : h("span", { class: "avatar avatar--md avatar--fallback chart__you", "aria-hidden": "true" }, (me.name || "?").slice(0, 1).toUpperCase());
-    const chart = h("div", { class: "chart" }, grid, bar, face);
-    const card = h("div", { class: "card reveal" },
-      h("div", { class: "game__head" }, h("span", null, `Question ${r.position} of ${state.total_questions}`), dots(r.position)),
-      h("p", { class: "muted" }, "Let’s see how rare that was"),
-      readout, chart,
-      h("div", { class: "cta row row--center" }, skip));
-
-    const D = 5200;
-    const ease = (x) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
-    // Fast start, a long stall near the top, then a slow crawl to the final level.
-    const prog = (u) => {
-      if (u < 0.3) return 0.45 * (1 - Math.pow(1 - u / 0.3, 2));
-      if (u < 0.7) return 0.45 + 0.35 * ease((u - 0.3) / 0.4);
-      return 0.8 + 0.2 * ease((u - 0.7) / 0.3);
-    };
-    let raf = 0, tm = 0, t0 = 0, H = 0, finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      reveal = false;
-      show(screenResult());
-    };
-    const frame = (now) => {
-      if (!t0) t0 = now;
-      const u = Math.min(1, (now - t0) / D);
-      // A zero-point answer rises a little and falls back.
-      const lvl = target > 0 ? target * prog(u) : 0.12 * Math.sin(Math.PI * Math.pow(u, 0.7));
-      face.style.transform = `translateY(${-lvl * H}px)`;
-      bar.style.transform = `scaleY(${lvl})`;
-      readout.textContent = `${Math.round((target > 0 ? target * prog(u) : 0) * 1000)}pp`;
-      rows.forEach((row, i) => row.classList.toggle("is-lit", lvl * 10 >= i + 1));
-      if (u < 1) raf = requestAnimationFrame(frame);
-      else tm = setTimeout(finish, 1000);
-    };
-    skip.addEventListener("click", finish);
-    // Armed on the next frame: show() runs right after this function returns and must not cancel it.
-    requestAnimationFrame(() => {
-      stopReveal = () => { finished = true; cancelAnimationFrame(raf); clearTimeout(tm); };
-      H = chart.clientHeight;
-      raf = requestAnimationFrame(frame);
-    });
-    say("Revealing your result.");
-    return card;
-  }
-
+  // After each answer: confirm it was accepted and which pool answer it counted as. No tier, no points.
+  // Those are worked out after the day ends, from what everyone answered.
   function screenResult() {
     const r = last;
     const lastOne = state.finished;
     const card = h("div", { class: "card result" });
-    const button = h("button", { class: "btn btn--pink btn--lg", type: "button", "data-focus": "" }, lastOne ? "See my results" : "Next question");
+    const button = h("button", { class: "btn btn--pink btn--lg", type: "button", "data-focus": "" }, lastOne ? "Finish" : "Next question");
     button.addEventListener("click", () => act(button, card, async () => {
       last = null;
       if (state.finished) return render();
@@ -292,92 +236,42 @@
       render();
     }));
 
+    let head;
     let line;
-    if (r.timed_out) line = "Time’s up! No answer counted.";
-    else if (r.matched) line = ["Counted as ", h("strong", null, r.matched), "."];
-    else if (r.answer) line = ["“", r.answer, "” isn’t on today’s list."];
-    else line = "You didn’t answer.";
+    if (r.timed_out) { head = "Time’s up"; line = "No answer counted for this one."; }
+    else if (r.matched) { head = "Locked in"; line = ["Counted as ", h("strong", null, r.matched), "."]; }
+    else { head = "No valid answer"; line = "Nothing you tried was in the answer pool, so this one is a miss."; }
 
     card.append(
       h("div", { class: "game__head" }, h("span", null, `Question ${r.position} of ${state.total_questions}`), dots(r.position)),
-      h("div", { class: `tier tier-${r.tier} result__tier`, "data-focus": "", tabindex: "-1" }, r.tier_name),
-      h("div", { class: `result__points tier-${r.tier}` }, `+${r.points}`),
-      h("p", { class: "muted" }, line),
-      h("p", { class: "muted small" }, `Total so far: ${state.score} / ${state.max_score}`),
+      h("h2", { class: "result__lock", "data-focus": "", tabindex: "-1" }, head),
+      h("p", null, line),
+      h("p", { class: "muted small" }, "Your score is a surprise. It’s worked out from what everyone answers and revealed after the day ends."),
       h("div", { class: "cta row row--center" }, button));
-    say(`${r.tier_name}. ${r.points} points.`);
+    say(`${head}. ${r.matched ? `Counted as ${r.matched}.` : ""}`);
     return card;
   }
 
   function screenFinal() {
-    const n = state.total_questions;
-    const wrap = h("div", { class: "grid" });
-
-    // --- score card ---
-    const row = state.answered.map((a) => a.emoji).join("");
     const recap = h("ol", { class: "recap" }, state.answered.map((a) =>
       h("li", null,
-        h("span", { class: `tier tier-${a.tier}` }, a.tier_name),
+        h("span", { class: "tier tier-0" }, `#${a.position}`),
         h("span", { class: "q" }, a.prompt,
-          h("span", { class: "mine" }, a.timed_out ? "Time ran out" : a.answer ? `You said: ${a.answer}` : "No answer")),
-        h("strong", null, `+${a.points}`))));
+          h("span", { class: "mine" }, a.timed_out ? "Time ran out" : a.matched ? `You said: ${a.answer} (counted as ${a.matched})` : "No valid answer")),
+        h("span", { class: "muted" }, "?"))));
 
-    const status = h("span", { class: "vh", role: "status" });
-    const copyBtn = h("button", { class: "btn btn--pink", type: "button" }, "Copy result");
-    copyBtn.addEventListener("click", async () => {
-      const ok = await copyText(state.share.text);
-      copyBtn.textContent = ok ? "Copied!" : "Copy failed";
-      status.textContent = ok ? "Result copied to clipboard" : "Could not copy";
-      setTimeout(() => { copyBtn.textContent = "Copy result"; }, 2000);
-    });
-
-    wrap.append(h("div", { class: "card center" },
-      h("div", { class: "muted", "data-focus": "", tabindex: "-1" }, `Your score for ${state.date}`),
-      h("div", { class: "final__score" }, String(state.score), h("small", null, ` / ${state.max_score}`)),
-      h("div", { class: "emoji-row", role: "img", "aria-label": `Tier results: ${state.answered.map((a) => a.tier_name).join(", ")}` }, row),
+    const card = h("div", { class: "card center" },
+      h("h2", { "data-focus": "", tabindex: "-1" }, "All locked in"),
+      h("p", { class: "muted" }, "Nobody knows their score yet, including us. Once the day ends, every answer is ranked by how many people wrote it, and you get to watch yours revealed question by question."),
       recap,
-      h("pre", { class: "sharebox", "aria-label": "Share text preview" }, state.share.text),
-      h("div", { class: "cta row row--center" },
-        copyBtn,
-        h("a", { class: "btn", href: state.share.url }, "Open share page"),
-        h("a", { class: "btn btn--ghost", href: urls.board }, "Leaderboard")),
-      status,
-      h("p", { class: "muted small mt-l" }, "New questions in ",
-        h("strong", { "data-countdown": "", "data-target": state.next_reset_ms, "data-now": state.server_now_ms }, "--:--:--"))));
-
-    // --- most popular answers ---
-    const breakdown = h("div", { class: "card" }, h("h2", null, "Most popular answers"),
-      h("p", { class: "muted small" }, "Share is how much of the valid-answer pie each one got. The tier is how rare it looks right now."));
-    (state.breakdown || []).forEach((q) => {
-      const list = h("ul", { class: "pop" });
-      if (!q.answers.length) list.append(h("li", null, h("span", { class: "muted" }, "No valid answers yet.")));
-      q.answers.forEach((a) => {
-        const fill = h("div", { class: "bar__fill" });
-        fill.style.width = `${Math.max(2, a.share)}%`;
-        list.append(h("li", { class: a.mine ? "is-mine" : "" },
-          h("span", { class: "name" }, a.text, a.mine ? " (you)" : "", h("span", { class: "tier" }, a.tier_name)),
-          h("span", { class: "muted" }, `${a.share}% (${a.plays} plays)`),
-          h("div", { class: "bar", "aria-hidden": "true" }, fill)));
-      });
-      breakdown.append(h("details", { class: "break", open: q.position === 1 },
-        h("summary", null, `${q.position}. ${q.prompt}`), h("div", { class: "body" }, list)));
-    });
-    wrap.append(breakdown);
-    return wrap;
-  }
-
-  async function copyText(text) {
-    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall through */ }
-    try {
-      const ta = h("textarea", { readonly: "", "aria-hidden": "true" });
-      ta.value = text;
-      ta.className = "vh";
-      document.body.append(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      ta.remove();
-      return ok;
-    } catch (e) { return false; }
+      h("p", { class: "mt-l" }, "Results reveal in ",
+        h("strong", { "data-countdown": "", "data-target": state.next_reset_ms, "data-now": state.server_now_ms }, "--:--:--")),
+      h("p", { class: "muted small" }, "12 am Eastern / 9 pm Pacific, when the next set opens."));
+    if (state.pending_reveal) {
+      card.append(h("div", { class: "cta row row--center" },
+        h("a", { class: "btn btn--pink", href: urls.results }, "Watch your earlier results")));
+    }
+    return card;
   }
 
   // ---------- go ----------

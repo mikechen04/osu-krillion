@@ -36,8 +36,8 @@ class UserAdmin(admin.ModelAdmin):
             "Access",
             {
                 "fields": ("is_active", "is_staff", "is_superuser"),
-                "description": "Prefer Staff → Team to set moderator/admin. "
-                "Staff = can open admin. Superuser = full admin (can manage players).",
+                "description": "Prefer Staff → Team (admins add/remove moderators) or "
+                "`make_admin`. Moderators get question tools; admins only manage mods.",
             },
         ),
         ("Privacy", {"fields": ("is_public",)}),
@@ -49,26 +49,29 @@ class UserAdmin(admin.ModelAdmin):
         return roles.role_of(obj)
 
     def has_module_permission(self, request):
-        return request.user.is_active and request.user.is_superuser
+        # Intentionally narrow: user rows are managed via Staff → Team / make_admin.
+        return False
 
     def has_view_permission(self, request, obj=None):
-        return self.has_module_permission(request)
+        return False
 
     def has_add_permission(self, request):
         return False
 
     def has_change_permission(self, request, obj=None):
-        return self.has_module_permission(request)
+        return False
 
     def has_delete_permission(self, request, obj=None):
         return False
 
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        if obj.is_superuser or obj.is_staff:
-            obj.groups.add(roles.ensure_moderator_group())
+        if obj.is_superuser:
+            roles.set_role(obj, roles.ROLE_ADMIN)
+        elif obj.is_staff:
+            roles.set_role(obj, roles.ROLE_MODERATOR)
         else:
-            obj.groups.remove(roles.ensure_moderator_group())
+            roles.set_role(obj, roles.ROLE_PLAYER)
 
 
 def admin_login(request, extra_context=None):
@@ -82,7 +85,7 @@ def admin_login(request, extra_context=None):
 
 
 admin.site.login = admin_login
-admin.site.site_header = "osu! trivia"
-admin.site.site_title = "osu! trivia admin"
+admin.site.site_header = "osu!krillion"
+admin.site.site_title = "osu!krillion admin"
 admin.site.index_title = "Home"
 admin.site.enable_nav_sidebar = False

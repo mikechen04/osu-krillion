@@ -1,23 +1,34 @@
+import json
+import re
 from datetime import timedelta
+from unittest import mock
 
+from django.core.management import call_command
 from django.test import Client, TestCase, override_settings
 
+from accounts import roles
 from core.models import Suggestion
 
-from . import clock, scheduling
-from .models import AcceptedAnswer, Question
-from .tests import T0, at, make_set, make_user
+from . import llm, pool, scheduling, submissions
+from .models import AcceptedAnswer, Attempt, DayResult, Question, Response
+from .question_bank import QUESTIONS
+from .tests import DAY, T0, at, make_set, make_user
+
+
+def question(prompt="Name a mod you can turn on", status=Question.Status.PENDING, answers=("Hidden | HD", "Hard Rock | HR", "Mirror"), **kw):
+    q = Question.objects.create(prompt=prompt, status=status, **kw)
+    rows, _ = pool.parse_pool("\n".join(answers))
+    pool.save_pool(q, rows)
+    return q
 
 
 @override_settings(RATELIMIT_ENABLED=False)
-class StaffDashboardTests(TestCase):
+class StaffTests(TestCase):
     def setUp(self):
         self.staff = make_user(9)
-        self.staff.is_staff = self.staff.is_superuser = True
-        self.staff.save()
+        roles.set_role(self.staff, roles.ROLE_MODERATOR)
         self.client = Client()
         self.client.force_login(self.staff)
-        make_set()  # today's 5 questions
 
     def test_non_staff_redirected(self):
         c = Client()
@@ -26,68 +37,371 @@ class StaffDashboardTests(TestCase):
         self.assertEqual(res.status_code, 302)
         self.assertIn("/login/", res["Location"])
 
-    def test_home_shows_today_and_drafts(self):
+    def test_old_pages_are_gone(self):
+        for url in ["/staff/guide/", f"/staff/day/{DAY.isoformat()}/", "/staff/schedule-tomorrow/"]:
+            self.assertEqual(self.client.get(url).status_code, 404, url)
+
+    def test_review_lists_pending_questions_with_their_pools(self):
+        question("Pending idea about skins")
+        question("Already approved one", status=Question.Status.APPROVED)
+        html = self.client.get("/staff/").content.decode()
+        self.assertIn("Pending idea about skins", html)
+        self.assertNotIn("Already approved one", html)
+        self.assertIn("Hard Rock", html)
+        self.assertIn("Approve", html)
+        approved = self.client.get("/staff/?show=approved").content.decode()
+        self.assertIn("Already approved one", approved)
+        self.assertEqual(self.client.get("/staff/?show=bogus").status_code, 200)
+
+    def test_nothing_about_rarity_is_editable(self):
+        q = question()
+        html = self.client.get(f"/staff/questions/{q.pk}/").content.decode().lower()
+        for word in ("seed", "rarity", "tier"):
+            self.assertNotIn(word, re.sub(r"you never set rarity[^<]*", "", html), word)
+
+    def test_staff_pages_have_no_inline_script_or_style(self):
+        q = question()
+        for url in ["/staff/", "/staff/questions/new/", f"/staff/questions/{q.pk}/"]:
+            html = self.client.get(url).content.decode()
+            self.assertNotRegex(html, r"<script(?![^>]*\bsrc=)[^>]*>")
+            self.assertNotIn("<style", html)
+            self.assertNotRegex(html, r"\sstyle=")
+
+    def test_approve_and_deny_from_the_list(self):
+        a, b = question("First question here"), question("Second question here")
+        res = self.client.post(f"/staff/questions/{a.pk}/decide/", {"action": "approve", "show": "pending"})
+        self.assertEqual(res.status_code, 302)
+        self.client.post(f"/staff/questions/{b.pk}/decide/", {"action": "deny"})
+        a.refresh_from_db()
+        b.refresh_from_db()
+        self.assertEqual((a.status, b.status), ("approved", "rejected"))
+        self.assertIn("Second question here", self.client.get("/staff/?show=denied").content.decode())
+        self.client.post(f"/staff/questions/{b.pk}/decide/", {"action": "reopen"})
+        b.refresh_from_db()
+        self.assertEqual(b.status, "pending")
+
+    def test_cannot_approve_a_tiny_pool(self):
+        q = question(answers=("Only one",))
+        res = self.client.post(f"/staff/questions/{q.pk}/decide/", {"action": "approve"}, follow=True)
+        q.refresh_from_db()
+        self.assertEqual(q.status, "pending")
+        self.assertContains(res, "at least 3 answers")
+
+    def test_decide_is_post_only(self):
+        q = question()
+        self.assertEqual(self.client.get(f"/staff/questions/{q.pk}/decide/").status_code, 405)
+
+    def test_approving_mirrors_to_the_players_suggestion(self):
+        suggestion = Suggestion.objects.create(user=make_user(3), text="Name a skin element please", examples="cursor\nhitcircle\nsliderball")
+        q = submissions.question_from_suggestion(suggestion)
+        self.client.post(f"/staff/questions/{q.pk}/decide/", {"action": "approve"})
+        suggestion.refresh_from_db()
+        self.assertEqual(suggestion.status, "approved")
+        self.assertIsNotNone(suggestion.reviewed_at)
+
+    def test_legacy_pending_suggestions_appear_in_review(self):
+        Suggestion.objects.create(user=make_user(3), text="Old suggestion from before the merge", examples="a\nb\nc")
+        html = self.client.get("/staff/").content.decode()
+        self.assertIn("Old suggestion from before the merge", html)
+        self.assertEqual(Question.objects.filter(source="player").count(), 1)
+        self.client.get("/staff/")  # no duplicates on the next visit
+        self.assertEqual(Question.objects.filter(source="player").count(), 1)
+
+    def test_denying_a_future_question_unschedules_it(self):
+        future = question(status=Question.Status.APPROVED)
         with at(T0):
-            draft = Question.objects.create(prompt="draft prompt for staff")
-            AcceptedAnswer.objects.create(question=draft, text="Answer", seed_tier=2)
-            Suggestion.objects.create(user=make_user(3), text="pending idea")
-            res = self.client.get("/staff/")
+            scheduling.ensure_day(DAY + timedelta(days=3))
+        future.refresh_from_db()
+        self.assertIsNotNone(future.date)
+        with at(T0):
+            self.client.post(f"/staff/questions/{future.pk}/decide/", {"action": "deny"})
+        future.refresh_from_db()
+        self.assertEqual((future.status, future.date, future.position), ("rejected", None, None))
+
+    def test_cannot_deny_a_question_that_is_live_or_played(self):
+        make_set()
+        live = Question.objects.get(date=DAY, position=1)
+        with at(T0):
+            self.client.post(f"/staff/questions/{live.pk}/decide/", {"action": "deny"})
+        live.refresh_from_db()
+        self.assertEqual(live.status, "approved")
+
+    def test_add_question_saves_for_review(self):
+        res = self.client.post(
+            "/staff/questions/new/",
+            {"prompt": "Name a hitsound sample set", "hint": "think normal", "pool": "Normal\nSoft | soft sample\nDrum", "action": "save"},
+        )
+        self.assertEqual(res.status_code, 302)
+        q = Question.objects.get()
+        self.assertEqual((q.status, q.source, q.submitted_by), ("pending", "staff", self.staff))
+        self.assertEqual(sorted(a.text for a in q.answers.all()), ["Drum", "Normal", "Soft"])
+        self.assertEqual(q.answers.get(text="Soft").alias_list(), ["soft sample"])
+
+    def test_add_and_approve_in_one_go(self):
+        self.client.post(
+            "/staff/questions/new/",
+            {"prompt": "Name a hitsound sample set", "pool": "Normal\nSoft\nDrum", "action": "approve"},
+        )
+        self.assertEqual(Question.objects.get().status, "approved")
+
+    def test_add_and_approve_with_a_tiny_pool_is_refused_and_saves_nothing(self):
+        res = self.client.post("/staff/questions/new/", {"prompt": "Name a hitsound sample set", "pool": "Normal", "action": "approve"})
         self.assertEqual(res.status_code, 200)
-        html = res.content.decode()
-        self.assertIn("Staff", html)
-        self.assertIn("draft prompt for staff", html)
-        self.assertIn("Name a mod", html)
+        self.assertContains(res, "at least 3 answers")
+        self.assertFalse(Question.objects.exists())
 
-    def test_day_shows_rarities(self):
-        with at(T0):
-            day = clock.today()
-            res = self.client.get(f"/staff/day/{day.isoformat()}/")
+    def test_add_question_validation(self):
+        res = self.client.post("/staff/questions/new/", {"prompt": "short", "pool": "", "action": "save"})
         self.assertEqual(res.status_code, 200)
-        html = res.content.decode().lower()
-        self.assertIn("seed", html)
-        self.assertIn("live", html)
+        self.assertFalse(Question.objects.exists())
 
-    def test_schedule_tomorrow_from_drafts(self):
-        with at(T0):
-            tomorrow = clock.today() + timedelta(days=1)
-            # Clear any questions already on tomorrow
-            Question.objects.filter(date=tomorrow).update(date=None, position=None)
-            drafts = []
-            for i in range(3):
-                q = Question.objects.create(prompt=f"tmrw draft {i}")
-                AcceptedAnswer.objects.create(question=q, text=f"A{i}", seed_tier=3)
-                drafts.append(q.pk)
-            res = self.client.post("/staff/schedule-tomorrow/", {"draft_ids": drafts})
-            self.assertEqual(res.status_code, 302)
-            scheduled = list(Question.objects.filter(date=tomorrow).order_by("position"))
-            self.assertEqual(len(scheduled), 3)
-            self.assertEqual([q.position for q in scheduled], [1, 2, 3])
+    def test_edit_question_and_pool_keeps_answer_identity(self):
+        q = question()
+        hidden = q.answers.get(text="Hidden")
+        res = self.client.post(
+            f"/staff/questions/{q.pk}/",
+            {"prompt": "Name a mod (reworded)", "hint": "", "pool": "Hidden | HD, hid\nHard Rock | HR\nFlashlight | FL", "action": "save"},
+        )
+        self.assertEqual(res.status_code, 302)
+        q.refresh_from_db()
+        self.assertEqual(q.prompt, "Name a mod (reworded)")
+        self.assertEqual(sorted(a.text for a in q.answers.all()), ["Flashlight", "Hard Rock", "Hidden"])  # Mirror removed
+        self.assertEqual(q.answers.get(text="Hidden").pk, hidden.pk)
+        self.assertEqual(q.answers.get(text="Hidden").alias_list(), ["HD", "hid"])
 
-    def test_fill_day_auto(self):
-        with at(T0):
-            day = clock.today() + timedelta(days=2)
-            for i in range(5):
-                q = Question.objects.create(prompt=f"auto {i}")
-                AcceptedAnswer.objects.create(question=q, text=f"X{i}")
-            res = self.client.post(f"/staff/day/{day.isoformat()}/fill/", {"mode": "auto"})
-            self.assertEqual(res.status_code, 302)
-            self.assertTrue(scheduling.day_ready(day))
+    def test_answers_players_already_gave_are_never_deleted(self):
+        make_set()
+        q = Question.objects.get(date=DAY, position=1)
+        player = make_user(30)
+        attempt = Attempt.objects.create(user=player, date=DAY)
+        Response.objects.create(attempt=attempt, question=q, position=1, served_at=T0, answered_at=T0, matched=q.answers.get(text="Hidden"))
+        self.client.post(
+            f"/staff/questions/{q.pk}/",
+            {"prompt": q.prompt, "pool": "Mirror\nFlashlight\nSomething new", "action": "save"},
+        )
+        self.assertTrue(q.answers.filter(text="Hidden").exists())  # kept so the player's match survives
+        self.assertFalse(q.answers.filter(text="Double Time").exists())
+        self.assertIsNotNone(Response.objects.get().matched)
 
-    def test_unschedule(self):
-        with at(T0):
-            day = clock.today()
-            q = Question.objects.filter(date=day, position=1).get()
-            res = self.client.post(f"/staff/unschedule/{q.pk}/")
-            self.assertEqual(res.status_code, 302)
-            q.refresh_from_db()
-            self.assertIsNone(q.date)
-            self.assertIsNone(q.position)
+    def test_edit_page_shows_how_it_played(self):
+        make_set()
+        q = Question.objects.get(date=DAY, position=1)
+        AcceptedAnswer.objects.filter(question=q, text="Hidden").update(plays=7, final_tier=1)
+        self.assertContains(self.client.get(f"/staff/questions/{q.pk}/"), "Hidden: 7 players")
 
-    def test_csp_clean(self):
+    def test_edit_can_approve_and_deny(self):
+        q = question()
+        self.client.post(f"/staff/questions/{q.pk}/", {"prompt": q.prompt, "pool": "A\nB\nC", "action": "approve"})
+        q.refresh_from_db()
+        self.assertEqual(q.status, "approved")
+        other = question("Another pending idea")
+        self.client.post(f"/staff/questions/{other.pk}/", {"prompt": other.prompt, "pool": "A\nB\nC", "action": "deny"})
+        other.refresh_from_db()
+        self.assertEqual(other.status, "rejected")
+
+    def test_ai_expand_merges_without_losing_or_duplicating_answers(self):
+        extra = [{"text": "Flashlight", "aliases": ["FL"]}, {"text": "hidden", "aliases": ["hd mod"]}, {"text": "Mirror", "aliases": []}]
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.expand_pool", return_value=extra):
+            res = self.client.post(
+                "/staff/ai-answers/",
+                data=json.dumps({"prompt": "Name a mod you can turn on", "pool": "Hidden | HD\nMirror"}),
+                content_type="application/json",
+            )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["added"], 1)
+        lines = data["pool"].splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("Hidden | HD, hd mod", lines)
+        self.assertIn("Flashlight | FL", lines)
+
+    def test_ai_expand_errors_are_friendly(self):
+        body = json.dumps({"prompt": "Name a mod you can turn on", "pool": "Hidden"})
+        with mock.patch("game.llm.llm_configured", return_value=False):
+            self.assertEqual(self.client.post("/staff/ai-answers/", data=body, content_type="application/json").status_code, 503)
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.expand_pool", return_value=None):
+            self.assertEqual(self.client.post("/staff/ai-answers/", data=body, content_type="application/json").status_code, 502)
+        self.assertEqual(self.client.post("/staff/ai-answers/", data="nope", content_type="application/json").status_code, 400)
+        self.assertEqual(self.client.post("/staff/ai-answers/", data=json.dumps({"prompt": "hi"}), content_type="application/json").status_code, 400)
+        self.assertEqual(self.client.get("/staff/ai-answers/").status_code, 405)
+
+
+@override_settings(RATELIMIT_ENABLED=False)
+class ScoreButtonTests(TestCase):
+    def setUp(self):
+        from .tests import play_all
+
+        make_set()
+        self.player = make_user(40)
         with at(T0):
+            play_all(self.player, ["hd", "taiko", "SH"])
+        self.admin = make_user(41)
+        roles.set_role(self.admin, roles.ROLE_ADMIN)
+        self.client = Client()
+        self.client.force_login(self.admin)
+
+    def post(self, mode="ai", day=None, client=None):
+        with at(T0 + timedelta(hours=1)):  # the day is still being played
+            return (client or self.client).post("/staff/settle/", {"day": (day or DAY).isoformat(), "mode": mode})
+
+    def test_button_scores_a_day_even_before_it_has_ended(self):
+        self.assertFalse(Attempt.objects.get().settled)
+        res = self.post("rules")
+        self.assertEqual(res.status_code, 302)
+        attempt = Attempt.objects.get()
+        self.assertTrue(attempt.settled)
+        self.assertGreater(attempt.score, 0)
+
+    def test_button_is_listed_for_admins(self):
+        with at(T0 + timedelta(hours=1)):
             html = self.client.get("/staff/").content.decode()
-            day = clock.today()
-            html += self.client.get(f"/staff/day/{day.isoformat()}/").content.decode()
-        self.assertNotRegex(html, r"<script(?![^>]*\bsrc=)")
-        self.assertNotRegex(html, r"\son[a-z]+=\"")
-        self.assertNotRegex(html, r"\sstyle=\"")
+        self.assertIn("Calculate with AI", html)
+        self.assertIn("Calculate without AI", html)
+
+    def test_no_ai_never_calls_the_model(self):
+        with mock.patch("game.llm.suggest_tiers") as suggest:
+            self.post("rules")
+        suggest.assert_not_called()
+
+    def test_one_distinct_answer_says_there_was_nothing_to_compare(self):
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.suggest_tiers") as suggest:
+            res = self.client.post("/staff/settle/", {"day": DAY.isoformat(), "mode": "ai"}, follow=True)
+        suggest.assert_not_called()  # a lone answer has nothing to be compared with
+        self.assertContains(res, "nothing to compare")
+        self.assertNotContains(res, "didn&#x27;t answer")
+        self.assertEqual(DayResult.objects.get().note, "nothing_to_compare")
+
+    def _second_player(self):
+        from .tests import play_all
+
+        other = make_user(43)
+        with at(T0):
+            play_all(other, ["DT", "Mania", "A"])
+
+    def test_ai_failure_falls_back_to_the_rules_and_says_so(self):
+        self._second_player()
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.suggest_tiers", return_value=None):
+            res = self.client.post("/staff/settle/", {"day": DAY.isoformat(), "mode": "ai"}, follow=True)
+        self.assertEqual(Attempt.objects.filter(settled=True).count(), 2)
+        self.assertContains(res, "didn&#x27;t answer")
+        self.assertEqual(DayResult.objects.get().note, "ai_failed")
+
+    def test_ai_success_is_reported(self):
+        self._second_player()
+        said = {"Hidden": 2, "Double Time": 3}
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.suggest_tiers", return_value=said):
+            res = self.client.post("/staff/settle/", {"day": DAY.isoformat(), "mode": "ai"}, follow=True)
+        self.assertContains(res, "with the AI")
+        self.assertEqual(DayResult.objects.get().method, "llm")
+
+    def test_missing_key_is_reported(self):
+        self._second_player()
+        with mock.patch("game.llm.llm_configured", return_value=False):
+            res = self.client.post("/staff/settle/", {"day": DAY.isoformat(), "mode": "ai"}, follow=True)
+        self.assertContains(res, "no AI key")
+
+    def test_can_score_again(self):
+        self.post("rules")
+        before = Attempt.objects.get().score
+        self.post("rules")
+        self.assertEqual(Attempt.objects.get().score, before)
+
+    def test_moderators_and_players_cannot_use_it(self):
+        mod = make_user(42)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        for user in (mod, self.player):
+            c = Client()
+            c.force_login(user)
+            self.post("rules", client=c)
+        self.assertFalse(Attempt.objects.get().settled)
+        c = Client()
+        c.force_login(mod)
+        self.assertNotContains(c.get("/staff/"), "Calculate with AI")
+
+    def test_bad_input(self):
+        self.assertEqual(self.client.post("/staff/settle/", {"day": "nope"}).status_code, 302)
+        self.assertEqual(self.client.get("/staff/settle/").status_code, 405)
+        self.client.post("/staff/settle/", {"day": "2020-01-01", "mode": "rules"})
+        self.assertFalse(Attempt.objects.get().settled)
+
+
+class PoolTests(TestCase):
+    def test_parse_pool_basics(self):
+        rows, warnings = pool.parse_pool("Hidden | HD, hid\n\n  Hard   Rock  |HR\nFlashlight\n")
+        self.assertEqual(rows, [
+            {"text": "Hidden", "aliases": ["HD", "hid"]},
+            {"text": "Hard Rock", "aliases": ["HR"]},
+            {"text": "Flashlight", "aliases": []},
+        ])
+        self.assertEqual(warnings, [])
+
+    def test_duplicates_merge_and_ambiguous_aliases_are_dropped(self):
+        rows, warnings = pool.parse_pool("Hidden | HD\nhidden | hid\nHard Rock | HD, HR")
+        self.assertEqual([r["text"] for r in rows], ["Hidden", "Hard Rock"])
+        self.assertEqual(rows[0]["aliases"], ["HD", "hid"])
+        self.assertEqual(rows[1]["aliases"], ["HR"])  # HD already belongs to Hidden
+        self.assertEqual(len(warnings), 1)
+
+    def test_round_trip(self):
+        text = "Hidden | HD, hid\nHard Rock | HR\nFlashlight"
+        rows, _ = pool.parse_pool(text)
+        self.assertEqual(pool.rows_to_text(rows), text)
+
+    def test_merge_rows_only_adds(self):
+        merged, added = pool.merge_rows(
+            [{"text": "Hidden", "aliases": ["HD"]}],
+            [{"text": "HD", "aliases": []}, {"text": "Mirror", "aliases": ["mir"]}, {"text": "mirror", "aliases": []}],
+        )
+        self.assertEqual(added, 1)
+        self.assertEqual([r["text"] for r in merged], ["Hidden", "Mirror"])
+
+
+class LlmHelperTests(TestCase):
+    def test_extract_json_tolerates_fences_and_chatter(self):
+        self.assertEqual(llm._extract_json('```json\n{"a": 1}\n```'), {"a": 1})
+        self.assertEqual(llm._extract_json('Sure! Here you go: {"a": 1} hope that helps'), {"a": 1})
+        self.assertIsNone(llm._extract_json("nothing here"))
+
+    @override_settings(LLM_API_KEY="")
+    def test_no_key_means_no_call(self):
+        with mock.patch("game.llm.requests.post") as post:
+            self.assertIsNone(llm._chat_json("s", "u"))
+            self.assertIsNone(llm.expand_pool("Name a thing", []))
+        post.assert_not_called()
+
+    @override_settings(LLM_API_KEY="k")
+    def test_retries_without_json_mode_after_a_400(self):
+        bad = mock.Mock(status_code=400)
+        good = mock.Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '{"tiers": {"Hidden": 2}}'}}]}
+        with mock.patch("game.llm.requests.post", side_effect=[bad, good]) as post:
+            data = llm._chat_json("s", "u")
+        self.assertEqual(data, {"tiers": {"Hidden": 2}})
+        self.assertIn("response_format", post.call_args_list[0].kwargs["json"])
+        self.assertNotIn("response_format", post.call_args_list[1].kwargs["json"])
+
+    @override_settings(LLM_API_KEY="k")
+    def test_suggest_tiers_ignores_unknown_answers_and_bad_values(self):
+        reply = {"tiers": {"hidden": 2, "Invented": 4, "Mirror": "x", "Taiko": 9}}
+        with mock.patch("game.llm._chat_json", return_value=reply):
+            out = llm.suggest_tiers("q", [("Hidden", 5), ("Mirror", 1), ("Taiko", 2)], {})
+        self.assertEqual(out, {"Hidden": 2})
+
+
+class QuestionBankTests(TestCase):
+    def test_bank_questions_all_have_big_pools(self):
+        prompts = [p for p, _, _ in QUESTIONS]
+        self.assertEqual(len(set(prompts)), len(prompts))
+        for prompt, _, text in QUESTIONS:
+            rows, warnings = pool.parse_pool(text)
+            self.assertGreaterEqual(len(rows), 15, prompt)
+            self.assertEqual(warnings, [], prompt)
+
+    def test_seed_command_adds_them_pending_and_is_idempotent(self):
+        call_command("seed_questions", verbosity=0)
+        self.assertEqual(Question.objects.filter(status="pending", source="generated").count(), len(QUESTIONS))
+        self.assertFalse(Question.objects.exclude(date=None).exists())
+        call_command("seed_questions", verbosity=0)
+        self.assertEqual(Question.objects.count(), len(QUESTIONS))
+        for q in Question.objects.all():
+            self.assertGreaterEqual(q.answers.count(), scheduling.MIN_POOL)

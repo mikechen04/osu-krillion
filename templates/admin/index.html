@@ -15,7 +15,7 @@
   <div class="simple-cards">
     <a class="simple-card" href="{% url 'admin:game_question_changelist' %}">
       <strong>Questions</strong>
-      <span>Write prompts, accepted answers, aliases and starting rarities. Set a date + position (1–5) to schedule.</span>
+      <span>Prefer Staff → Add question. Emergency edits only: prompts, answers, aliases, rarities, date + slot.</span>
     </a>
     <a class="simple-card" href="{% url 'admin:game_question_add' %}">
       <strong>Add a question</strong>
@@ -31,7 +31,7 @@
     </a>
     <a class="simple-card" href="{% url 'admin:game_question_changelist' %}?when=today">
       <strong>Today’s set</strong>
-      <span>Whatever is scheduled for today’s UTC date.</span>
+      <span>Whatever is scheduled for today’s date.</span>
     </a>
     <a class="simple-card" href="{% url 'staff_home' %}">
       <strong>Staff dashboard</strong>

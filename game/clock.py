@@ -1,8 +1,18 @@
-"""All "what day is it" logic lives here. The game day is the UTC date; it resets at 00:00 UTC."""
+"""All "what day is it" logic lives here.
 
-from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+The game day is the calendar date in GAME_TIME_ZONE (America/New_York by default), so a new day starts at
+12:00 am Eastern = 9:00 pm Pacific. Because it uses a real time zone, that stays true when the clocks change.
+"""
 
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
 from django.utils import timezone
+
+
+def zone() -> ZoneInfo:
+    return ZoneInfo(settings.GAME_TIME_ZONE)
 
 
 def now() -> datetime:
@@ -10,15 +20,15 @@ def now() -> datetime:
 
 
 def today(at: datetime | None = None) -> date:
-    return (at or now()).astimezone(dt_timezone.utc).date()
+    return (at or now()).astimezone(zone()).date()
 
 
 def next_reset(at: datetime | None = None) -> datetime:
     tomorrow = today(at) + timedelta(days=1)
-    return datetime.combine(tomorrow, time.min, tzinfo=dt_timezone.utc)
+    return datetime.combine(tomorrow, time.min, tzinfo=zone())
 
 
 def week_bounds(day: date) -> tuple[date, date]:
-    """Monday..Sunday (UTC) containing `day`."""
+    """Monday..Sunday containing `day`."""
     start = day - timedelta(days=day.weekday())
     return start, start + timedelta(days=6)

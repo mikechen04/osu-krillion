@@ -1,16 +1,15 @@
 from django.contrib import admin, messages
-from django.db import transaction
 from django.utils import timezone
 from django.utils.html import format_html
 
-from game.models import AcceptedAnswer, Question
+from game.models import Question
 
 from .models import Suggestion
 
 
 @admin.register(Suggestion)
 class SuggestionAdmin(admin.ModelAdmin):
-    """Approve → creates an unscheduled draft. Then add rarities/aliases and schedule it."""
+    """Emergency access. Suggestions are normally reviewed as questions under Staff."""
 
     list_display = ("short_text", "from_who", "status_label", "created_at")
     list_filter = ("status",)
@@ -25,7 +24,7 @@ class SuggestionAdmin(admin.ModelAdmin):
             "Suggestion",
             {
                 "fields": ("status", "text", "examples"),
-                "description": "Approve creates a draft question. Reject closes it. Nothing goes live automatically.",
+                "description": "Suggestions become questions in the Staff review queue.",
             },
         ),
         (
@@ -61,32 +60,42 @@ class SuggestionAdmin(admin.ModelAdmin):
     def get_queryset(self, request):
         return super().get_queryset(request).select_related("user", "created_question")
 
-    @admin.action(description="Approve → make draft question")
+    @admin.action(description="Approve → approve its question")
     def approve(self, request, queryset):
-        made = 0
+        from game import scheduling, submissions
+
+        done = skipped = 0
         for suggestion in queryset.filter(status=Suggestion.Status.PENDING):
-            with transaction.atomic():
-                question = Question.objects.create(prompt=suggestion.text, notes=f"From suggestion #{suggestion.pk}")
-                for line in suggestion.example_list():
-                    AcceptedAnswer.objects.create(question=question, text=line, seed_tier=3)
-                suggestion.status = Suggestion.Status.APPROVED
-                suggestion.reviewed_at = timezone.now()
-                suggestion.created_question = question
-                suggestion.save()
-            made += 1
-        self.message_user(
-            request,
-            f"Approved {made}. Drafts created — add rarities if needed, then schedule under Questions or Staff.",
-            messages.SUCCESS,
-        )
+            question = suggestion.created_question or submissions.question_from_suggestion(suggestion)
+            if question.answers.count() < scheduling.MIN_POOL:
+                skipped += 1  # needs a bigger answer pool first (Staff > Edit)
+                continue
+            question.status = Question.Status.APPROVED
+            question.save(update_fields=["status"])
+            submissions.mirror_review(question, approved=True)
+            done += 1
+        msg = f"Approved {done}."
+        if skipped:
+            msg += f" {skipped} need at least {scheduling.MIN_POOL} answers first (add them under Staff)."
+        self.message_user(request, msg, messages.SUCCESS if done else messages.WARNING)
 
     @admin.action(description="Reject")
     def reject(self, request, queryset):
-        n = queryset.filter(status=Suggestion.Status.PENDING).update(
-            status=Suggestion.Status.REJECTED, reviewed_at=timezone.now()
-        )
-        self.message_user(request, f"Rejected {n}.", messages.SUCCESS)
+        from game import submissions
 
+        n = 0
+        for suggestion in queryset.filter(status=Suggestion.Status.PENDING):
+            question = suggestion.created_question
+            if question is not None:
+                question.status = Question.Status.REJECTED
+                question.save(update_fields=["status"])
+                submissions.mirror_review(question, approved=False)
+            else:
+                suggestion.status = Suggestion.Status.REJECTED
+                suggestion.reviewed_at = timezone.now()
+                suggestion.save(update_fields=["status", "reviewed_at"])
+            n += 1
+        self.message_user(request, f"Rejected {n}.", messages.SUCCESS)
     def save_model(self, request, obj, form, change):
         if change and "status" in form.changed_data:
             obj.reviewed_at = timezone.now()

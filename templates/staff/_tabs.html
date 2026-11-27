@@ -1,7 +1,7 @@
 <nav class="tabs staff-tabs" aria-label="Staff">
-  <a href="{% url 'staff_home' %}"{% if tab == "home" %} aria-current="page"{% endif %}>Overview</a>
-  <a href="{% url 'staff_day' day=today %}"{% if tab == "today" %} aria-current="page"{% endif %}>Today</a>
-  <a href="{% url 'staff_day' day=tomorrow %}"{% if tab == "tomorrow" %} aria-current="page"{% endif %}>Tomorrow</a>
-  {% if is_site_admin %}<a href="{% url 'staff_team' %}"{% if tab == "team" %} aria-current="page"{% endif %}>Team</a>{% endif %}
-  <a href="{{ admin_root }}">Classic admin</a>
+  <a href="{% url 'staff_home' %}?show=pending"{% if tab == "pending" %} aria-current="page"{% endif %}>Review{% if counts.pending %} ({{ counts.pending }}){% endif %}</a>
+  <a href="{% url 'staff_home' %}?show=approved"{% if tab == "approved" %} aria-current="page"{% endif %}>Approved ({{ counts.approved }})</a>
+  <a href="{% url 'staff_home' %}?show=denied"{% if tab == "denied" %} aria-current="page"{% endif %}>Denied ({{ counts.denied }})</a>
+  <a href="{% url 'staff_question_new' %}"{% if tab == "add" %} aria-current="page"{% endif %}>Add question</a>
+  {% if is_owner %}<a href="{% url 'staff_team' %}"{% if tab == "team" %} aria-current="page"{% endif %}>Team</a>{% endif %}
 </nav>

@@ -1,3 +1,4 @@
+import hmac
 import json
 import re
 from datetime import date, timedelta
@@ -8,19 +9,20 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.http import Http404, JsonResponse
 from django.shortcuts import render
-from django.views.decorators.http import require_GET
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_http_methods
 
 from core.ratelimit import ratelimit
 
-from . import clock, leaderboard, services
+from . import clock, leaderboard, services, settlement
 from .models import Attempt
-from .tiers import MAX_POINTS, tier_info
+from .tiers import MAX_POINTS, TIERS, tier_info
 
 
 # --- JSON API ---------------------------------------------------------------
 
-def _error(code: str, message: str, status: int):
-    return JsonResponse({"error": {"code": code, "message": message}}, status=status)
+def _error(code: str, message: str, status: int, **extra):
+    return JsonResponse({"error": {"code": code, "message": message, **extra}}, status=status)
 
 
 def api(method: str):
@@ -36,7 +38,7 @@ def api(method: str):
             try:
                 return view(request, *args, **kwargs)
             except services.GameError as exc:
-                return _error(exc.code, exc.message, exc.status)
+                return _error(exc.code, exc.message, exc.status, **exc.extra)
 
         return wrapped
 
@@ -46,6 +48,7 @@ def api(method: str):
 @api("GET")
 @ratelimit("api_state", user=120, ip=300)
 def api_state(request):
+    settlement.kick()
     return JsonResponse(services.get_state(request.user))
 
 
@@ -72,11 +75,68 @@ def api_answer(request):
     return JsonResponse({**state, "result": result})
 
 
+@api("GET")
+@ratelimit("api_results", user=60, ip=180)
+def api_results(request, day: date):
+    attempt = Attempt.objects.filter(user=request.user, date=day, settled=True).first()
+    if attempt is None:
+        return _error("not_ready", "Those results aren't in yet.", 404)
+    return JsonResponse(services.results_for(attempt))
+
+
+@api("POST")
+@ratelimit("api_seen", user=60, ip=180)
+def api_results_seen(request, day: date):
+    attempt = Attempt.objects.filter(user=request.user, date=day, settled=True).first()
+    if attempt is None:
+        return _error("not_ready", "Those results aren't in yet.", 404)
+    services.mark_revealed(attempt)
+    return JsonResponse({"ok": True})
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def internal_settle(request):
+    """For a cron pinger: score any finished days. Guarded by SETTLE_TOKEN (Bearer header or ?token=)."""
+    token = settings.SETTLE_TOKEN
+    given = request.headers.get("Authorization", "").removeprefix("Bearer ").strip() or request.GET.get("token", "")
+    if not token or not hmac.compare_digest(given.encode(), token.encode()):
+        raise Http404
+    done = settlement.settle_all()
+    return JsonResponse({"settled": [d.isoformat() for d in done]})
+
+
 # --- Pages ------------------------------------------------------------------
 
 @login_required
 def play(request):
+    settlement.kick()
     return render(request, "game/play.html")
+
+
+@login_required
+def results_page(request, day: date | None = None):
+    """The reveal. With no date it picks the newest day the player hasn't watched, else the newest scored one."""
+    settlement.kick()
+    attempt = None
+    if day is not None:
+        attempt = Attempt.objects.filter(user=request.user, date=day, settled=True).first()
+    else:
+        attempt = services.pending_reveal(request.user) or (
+            Attempt.objects.filter(user=request.user, settled=True, responses__isnull=False).order_by("-date").first()
+        )
+    today = clock.today()
+    played_today = Attempt.objects.filter(user=request.user, date=today).exists()
+    return render(
+        request,
+        "game/results.html",
+        {
+            "attempt": attempt,
+            "day": attempt.date if attempt else day,
+            "played_today": played_today,
+            "tier_names_json": json.dumps({t.level: t.name for t in TIERS.values() if t.level}),
+        },
+    )
 
 
 COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
@@ -84,6 +144,7 @@ COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
 
 @require_GET
 def leaderboard_page(request):
+    settlement.kick()
     today = clock.today()
     period = request.GET.get("tab", "daily")
     if period not in leaderboard.PERIODS:
@@ -91,13 +152,15 @@ def leaderboard_page(request):
     country = request.GET.get("country", "")
     country = country.upper() if COUNTRY_RE.match(country) else ""
 
+    # Scores only exist once a day has been scored, so the daily board shows the latest finished day.
+    last_scored = today - timedelta(days=1)
     day = today
     if period == "daily":
         try:
             day = date.fromisoformat(request.GET.get("date", ""))
         except ValueError:
-            day = today
-        day = min(day, today)
+            day = last_scored
+        day = min(day, last_scored)
 
     data = leaderboard.build(period, day=day, country=country, me=request.user)
     context = {
@@ -106,7 +169,7 @@ def leaderboard_page(request):
         "countries": leaderboard.countries(),
         "day": day,
         "prev_day": day - timedelta(days=1),
-        "next_day": day + timedelta(days=1) if day < today else None,
+        "next_day": day + timedelta(days=1) if day < last_scored else None,
         "week": clock.week_bounds(today) if period == "weekly" else None,
         "max_score": settings.QUESTIONS_PER_DAY * MAX_POINTS,
         **data,
