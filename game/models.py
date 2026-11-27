@@ -28,8 +28,8 @@ class Question(models.Model):
 
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.APPROVED, db_index=True)
     source = models.CharField(max_length=12, blank=True, help_text="staff, player or generated. Internal.")
-    ai_full = models.BooleanField(
-        default=False, editable=False, help_text="The AI has run out of new answers to add to this question's pool."
+    ai_stalls = models.PositiveSmallIntegerField(
+        default=0, editable=False, help_text="Batches in a row where the AI found (almost) nothing new to add."
     )
     submitted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
@@ -179,3 +179,32 @@ class DayResult(models.Model):
 
     def __str__(self) -> str:
         return f"{self.date} {self.status}"
+
+class AnswerSuggestion(models.Model):
+    """An answer a player thinks a question should accept. Collected after they finish the day and
+    reviewed by staff, who can add it to the question's pool."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending"
+        ADDED = "added"
+        DISMISSED = "dismissed"
+
+    question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name="answer_suggestions")
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    text = models.CharField(max_length=100)
+    key = models.CharField(max_length=120, db_index=True, editable=False)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["question", "user", "key"], name="one_suggestion_per_player_answer")]
+        ordering = ["-created_at"]
+
+    def save(self, *args, **kwargs):
+        self.key = compact(self.text)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.text} -> {self.question_id}"

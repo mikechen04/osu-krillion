@@ -983,3 +983,14 @@ table.data th { color: var(--muted); font-size: 0.875rem; font-weight: 600; }
 .staff-check { display: flex; align-items: center; gap: 8px; font-weight: 500; font-size: 0.95rem; }
 .staff-check input { width: auto; }
 .staff-fill__summary, .staff-fill__status { margin: 0; color: var(--muted); font-size: 0.95rem; }
+.suggest-box { margin: 24px auto 0; max-width: 560px; text-align: left; border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+.suggest-box summary { cursor: pointer; font-weight: 600; }
+.suggest-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 16px; }
+.suggest-q { margin: 0 0 6px; font-weight: 600; }
+.suggest-row { display: flex; gap: 8px; }
+.suggest-row input { flex: 1; min-width: 0; }
+.suggest-note { margin: 4px 0 0; min-height: 1em; }
+.staff-sugg { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.staff-sugg li { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.staff-sugg__text { font-weight: 600; }
+.staff-sugg form { display: inline; }

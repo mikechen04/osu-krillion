@@ -17,8 +17,8 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count, F, Q
 
 from . import clock, scheduling
-from .matching import MAX_ANSWER_LEN, match_answer
-from .models import Attempt, Question, Response
+from .matching import MAX_ANSWER_LEN, compact, match_answer
+from .models import AnswerSuggestion, Attempt, Question, Response
 from .tiers import MAX_POINTS, tier_info
 
 
@@ -320,3 +320,44 @@ def get_state(user) -> dict:
     else:
         state["status"] = "between"
     return state
+
+MAX_SUGGESTIONS_PER_QUESTION = 5
+
+
+def suggest_answer(user, question_id: int, raw) -> dict:
+    """A player who has finished their set suggests an answer a question should have accepted.
+    It only goes to the staff review list; it never changes scoring."""
+    text = " ".join(str(raw or "").split())
+    if not text:
+        raise GameError("empty", "Type an answer first.")
+    if len(text) > MAX_ANSWER_LEN:
+        raise GameError("too_long", f"Keep it under {MAX_ANSWER_LEN} characters.")
+    key = compact(text)
+    if not key:
+        raise GameError("empty", "Type an answer first.")
+
+    response = (
+        Response.objects.select_related("attempt", "question")
+        .filter(attempt__user=user, question_id=question_id, answered_at__isnull=False)
+        .order_by("-attempt__date")
+        .first()
+    )
+    if response is None:
+        raise GameError("not_played", "You can only suggest answers for questions you played.", 403)
+    done = response.attempt.responses.filter(answered_at__isnull=False).count()
+    if done < settings.QUESTIONS_PER_DAY:
+        raise GameError("not_finished", "Finish all of today's questions first.", 403)
+
+    question = response.question
+    if any(key in answer.match_keys for answer in question.answers.all()):
+        raise GameError("already_accepted", "That one is already accepted for this question.", 409)
+    mine = AnswerSuggestion.objects.filter(question=question, user=user)
+    if mine.filter(key=key).exists():
+        return {"ok": True, "repeat": True, "left": max(0, MAX_SUGGESTIONS_PER_QUESTION - mine.count())}
+    if mine.count() >= MAX_SUGGESTIONS_PER_QUESTION:
+        raise GameError("limit", "You've sent the most suggestions allowed for this question.", 429)
+    try:
+        AnswerSuggestion.objects.create(question=question, user=user, text=text)
+    except IntegrityError:  # double click
+        pass
+    return {"ok": True, "repeat": False, "left": max(0, MAX_SUGGESTIONS_PER_QUESTION - mine.count())}

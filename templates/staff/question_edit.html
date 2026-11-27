@@ -69,6 +69,25 @@
       </div>
     </form>
   </section>
+
+  {% if question and player_answers %}
+  <section class="staff-card">
+    <header class="staff-card__head"><h2>Answers players suggested</h2></header>
+    <p class="staff-hint">Players who finished the day can suggest answers they think should have counted. Adding one puts it in the pool for this question; it doesn't change scores that were already worked out.</p>
+    <ul class="staff-sugg">
+      {% for s in player_answers %}
+      <li>
+        <span class="staff-sugg__text">{{ s.text }}</span>
+        <span class="muted small">{{ s.n }} player{{ s.n|pluralize }}</span>
+        <form method="post" action="{% url 'staff_answer_suggestion' pk=question.pk %}">{% csrf_token %}<input type="hidden" name="key" value="{{ s.key }}">
+          <button class="btn btn--pink btn--sm" name="action" value="add" type="submit">Add to answers</button></form>
+        <form method="post" action="{% url 'staff_answer_suggestion' pk=question.pk %}">{% csrf_token %}<input type="hidden" name="key" value="{{ s.key }}">
+          <button class="btn btn--ghost btn--sm" name="action" value="dismiss" type="submit">Dismiss</button></form>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
 </div>
 {% endblock %}
 {% block scripts %}

@@ -8,14 +8,14 @@ from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth import get_user_model
 from django.core.paginator import Paginator
-from django.db.models import Count, Q
+from django.db.models import Count, Min, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
 
 from accounts import roles
-from game.models import Attempt, DayResult, Question
+from game.models import AnswerSuggestion, Attempt, DayResult, Question
 
 from . import aifill, clock, llm, pool, scheduling, settlement, submissions
 from .staff_forms import QuestionForm
@@ -155,7 +155,12 @@ def staff_home(request):
     show = request.GET.get("show", "pending")
     if show not in SHOW:
         show = "pending"
-    qs = _listed(SHOW[show]).prefetch_related("answers").select_related("submitted_by")
+    qs = (
+        _listed(SHOW[show])
+        .prefetch_related("answers")
+        .select_related("submitted_by")
+        .annotate(player_answers=Count("answer_suggestions", filter=Q(answer_suggestions__status="pending"), distinct=True))
+    )
     qs = qs.order_by("created_at", "id") if show == "pending" else qs.order_by("-created_at", "-id")
     page = Paginator(qs, PAGE_SIZE).get_page(request.GET.get("page"))
     cards = []
@@ -182,9 +187,6 @@ def staff_home(request):
             queue=scheduling.queue_size(),
             days_covered=scheduling.days_covered(),
             results=list(DayResult.objects.all()[:5]),
-            score_days=_score_days() if roles.is_admin(request.user) else [],
-            fill=aifill.overview(aifill.DEFAULT_TARGET) if roles.is_admin(request.user) else None,
-            fill_targets=aifill.TARGETS,
             llm_ready=llm.llm_configured(),
         ),
     )
@@ -259,6 +261,12 @@ def staff_question_edit(request, pk: int):
                 if action == "approve":
                     return redirect("staff_home")
                 return redirect("staff_question_edit", pk=question.pk)
+    player_answers = list(
+        question.answer_suggestions.filter(status=AnswerSuggestion.Status.PENDING)
+        .values("key")
+        .annotate(text=Min("text"), n=Count("id"))
+        .order_by("-n", "text")
+    )
     played = [a for a in question.answers.all() if a.plays]
     played.sort(key=lambda a: (-a.plays, a.text))
     return render(
@@ -271,6 +279,7 @@ def staff_question_edit(request, pk: int):
             question=question,
             state=_state_label(question),
             played=played,
+            player_answers=player_answers,
         ),
     )
 
@@ -355,6 +364,24 @@ def _score_days(limit: int = 7) -> list[dict]:
 
 
 @_admin_required
+def staff_admin(request):
+    """Admin-only page: calculate scores and the AI answer filler."""
+    return render(
+        request,
+        "staff/admin.html",
+        _context(
+            request,
+            tab="admin",
+            results=list(DayResult.objects.all()[:5]),
+            score_days=_score_days(),
+            fill=aifill.overview(aifill.DEFAULT_TARGET),
+            fill_targets=aifill.TARGETS,
+            llm_ready=llm.llm_configured(),
+        ),
+    )
+
+
+@_admin_required
 @require_POST
 def staff_settle(request):
     """Calculate a day's scores now. Admins only. 'ai' asks the model to adjust rarities; 'rules' never calls it."""
@@ -364,12 +391,12 @@ def staff_settle(request):
         day = date_cls.fromisoformat(request.POST.get("day", ""))
     except ValueError:
         messages.error(request, "Pick a day first.")
-        return redirect("staff_home")
+        return redirect("staff_admin")
     mode = request.POST.get("mode", "ai")
     use_llm = mode != "rules"
     if not Attempt.objects.filter(date=day).exists():
         messages.error(request, "Nobody played that day.")
-        return redirect("staff_home")
+        return redirect("staff_admin")
     result = settlement.settle_day(day, use_llm=use_llm, force=True)
     when = day.strftime("%b %d").replace(" 0", " ")
     if result is None:
@@ -391,7 +418,7 @@ def staff_settle(request):
             messages.warning(request, f"{head} without the AI because no AI key is set up.{tail}")
         else:
             messages.warning(request, f"{head} without the AI because it didn't answer. You can press the button again to retry.{tail}")
-    return redirect("staff_home")
+    return redirect("staff_admin")
 
 
 @_admin_required
@@ -408,3 +435,23 @@ def staff_ai_fill_step(request):
     if not llm.llm_configured():
         return JsonResponse({"error": "No AI key is set up on the server."}, status=503)
     return JsonResponse(aifill.step(payload.get("target"), bool(payload.get("retry_full"))))
+
+
+@_moderator_required
+@require_POST
+def staff_answer_suggestion(request, pk: int):
+    """Add a player-suggested answer to the question's pool, or dismiss it."""
+    question = get_object_or_404(Question, pk=pk)
+    pending = question.answer_suggestions.filter(status=AnswerSuggestion.Status.PENDING, key=request.POST.get("key", ""))
+    first = pending.first()
+    if first is None:
+        messages.error(request, "That suggestion is already handled.")
+        return redirect("staff_question_edit", pk=pk)
+    if request.POST.get("action") == "add":
+        pool.add_rows(question, [{"text": first.text, "aliases": []}])
+        pending.update(status=AnswerSuggestion.Status.ADDED)
+        messages.success(request, f"Added “{first.text}” to the answer pool.")
+    else:
+        pending.update(status=AnswerSuggestion.Status.DISMISSED)
+        messages.success(request, "Dismissed.")
+    return redirect("staff_question_edit", pk=pk)

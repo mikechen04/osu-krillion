@@ -10,7 +10,7 @@ from accounts import roles
 from core.models import Suggestion
 
 from . import llm, pool, scheduling, submissions
-from .models import AcceptedAnswer, Attempt, DayResult, Question, Response
+from .models import AcceptedAnswer, AnswerSuggestion, Attempt, DayResult, Question, Response
 from .question_bank import QUESTIONS
 from .tests import DAY, T0, at, make_set, make_user
 
@@ -254,9 +254,20 @@ class ScoreButtonTests(TestCase):
 
     def test_button_is_listed_for_admins(self):
         with at(T0 + timedelta(hours=1)):
-            html = self.client.get("/staff/").content.decode()
+            html = self.client.get("/staff/admin/").content.decode()
         self.assertIn("Calculate with AI", html)
         self.assertIn("Calculate without AI", html)
+        with at(T0 + timedelta(hours=1)):
+            self.assertNotIn("Calculate with AI", self.client.get("/staff/").content.decode())
+
+    def test_moderators_cannot_see_the_admin_page_or_its_tab(self):
+        mod = make_user(42)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        client = Client()
+        client.force_login(mod)
+        self.assertNotEqual(client.get("/staff/admin/").status_code, 200)
+        self.assertNotIn("/staff/admin/", client.get("/staff/").content.decode())
+        self.assertNotIn("Calculate with AI", client.get("/staff/").content.decode())
 
     def test_no_ai_never_calls_the_model(self):
         with mock.patch("game.llm.suggest_tiers") as suggest:
@@ -432,24 +443,38 @@ class AiFillTests(TestCase):
         self.assertEqual(data["added"], 20)
         self.assertEqual(self.q.answers.count(), 23)
         self.assertIn("zero", self.q.answers.get(text="seed 0").aliases)
-        self.assertFalse(Question.objects.get(pk=self.q.pk).ai_full)
+        self.assertEqual(Question.objects.get(pk=self.q.pk).ai_stalls, 0)
 
     def test_new_answers_are_matchable(self):
         with mock.patch("game.llm.expand_pool", return_value=[{"text": "Cookiezi Fan", "aliases": []}]):
             self.step(target=100)
         self.assertIn("cookiezifan", self.q.answers.get(text="Cookiezi Fan").match_keys)
 
-    def test_a_dry_topic_is_marked_full_and_skipped(self):
-        with mock.patch("game.llm.expand_pool", return_value=[{"text": "one more", "aliases": []}]):
-            data = self.step(target=100).json()
-        self.assertTrue(data["used_up"])
-        self.assertTrue(Question.objects.get(pk=self.q.pk).ai_full)
+    def test_a_dry_topic_is_skipped_only_after_three_weak_batches_in_a_row(self):
+        weak = [{"text": "one more", "aliases": []}]
+        with mock.patch("game.llm.expand_pool", return_value=weak):
+            first = self.step(target=100).json()
+            self.assertFalse(first["used_up"])  # one weak batch is not enough to give up
+            self.assertEqual(self.aifill.overview(100)["todo"], 1)
+            self.step(target=100)
+            third = self.step(target=100).json()
+        self.assertTrue(third["used_up"])
+        self.assertEqual(Question.objects.get(pk=self.q.pk).ai_stalls, 3)
+        overview = self.aifill.overview(100)
+        self.assertEqual((overview["below"], overview["stuck"], overview["todo"]), (1, 1, 0))
         with mock.patch("game.llm.expand_pool") as ask:
             self.assertEqual(self.step(target=100).json()["state"], "done")
             ask.assert_not_called()
         with mock.patch("game.llm.expand_pool", return_value=[]) as ask:
             self.step(target=100, retry_full=True)
             ask.assert_called_once()
+
+    def test_a_good_batch_resets_the_stall_count(self):
+        Question.objects.filter(pk=self.q.pk).update(ai_stalls=2)
+        good = [{"text": f"good {i}", "aliases": []} for i in range(10)]
+        with mock.patch("game.llm.expand_pool", return_value=good):
+            self.step(target=100)
+        self.assertEqual(Question.objects.get(pk=self.q.pk).ai_stalls, 0)
 
     def test_no_answer_from_the_ai_asks_the_page_to_wait(self):
         with mock.patch("game.llm.expand_pool", return_value=None):
@@ -487,8 +512,104 @@ class AiFillTests(TestCase):
         self.assertNotEqual(Client().post("/staff/ai-fill/", "{}", content_type="application/json").status_code, 200)
 
     def test_button_is_on_the_staff_page(self):
-        self.assertIn("Add answers with AI", self.client.get("/staff/").content.decode())
+        self.assertIn("Add answers with AI", self.client.get("/staff/admin/").content.decode())
+        self.assertNotIn("Add answers with AI", self.client.get("/staff/").content.decode())
 
     def test_get_gives_the_count_for_a_target(self):
         data = self.client.get("/staff/ai-fill/?target=300").json()
-        self.assertEqual((data["total"], data["todo"], data["target"]), (1, 1, 300))
+        self.assertEqual((data["total"], data["below"], data["todo"], data["target"]), (1, 1, 1, 300))
+
+
+@override_settings(RATELIMIT_ENABLED=False)
+class AnswerSuggestionTests(TestCase):
+    def setUp(self):
+        from .tests import play_all
+
+        make_set()
+        self.player = make_user(70)
+        with at(T0):
+            play_all(self.player, ["hd", "taiko", "SH"])
+        self.q = Response.objects.filter(attempt__user=self.player).first().question
+        self.client = Client()
+        self.client.force_login(self.player)
+
+    def send(self, text, question=None, client=None):
+        with at(T0 + timedelta(minutes=5)):
+            return (client or self.client).post(
+                "/api/game/suggest-answer/",
+                json.dumps({"question_id": (question or self.q).pk, "text": text}),
+                content_type="application/json",
+            )
+
+    def test_a_finished_player_can_suggest_an_answer(self):
+        res = self.send("Totally New Answer")
+        self.assertEqual(res.status_code, 200)
+        s = AnswerSuggestion.objects.get()
+        self.assertEqual((s.user, s.question, s.status), (self.player, self.q, "pending"))
+
+    def test_answers_already_accepted_are_turned_down(self):
+        existing = self.q.answers.first().text
+        res = self.send(existing)
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(AnswerSuggestion.objects.count(), 0)
+
+    def test_same_suggestion_twice_counts_once(self):
+        self.send("Brand New")
+        self.assertTrue(self.send("brand  new").json()["repeat"])
+        self.assertEqual(AnswerSuggestion.objects.count(), 1)
+
+    def test_five_per_question(self):
+        for i in range(5):
+            self.assertEqual(self.send(f"idea number {i}").status_code, 200)
+        self.assertEqual(self.send("idea number 6").status_code, 429)
+
+    def test_empty_and_overlong_are_rejected(self):
+        self.assertEqual(self.send("   ").status_code, 400)
+        self.assertEqual(self.send("x" * 101).status_code, 400)
+
+    def test_must_have_played_that_question(self):
+        other = Question.objects.create(prompt="Never played", status=Question.Status.APPROVED)
+        self.assertEqual(self.send("anything", question=other).status_code, 403)
+
+    def test_must_have_finished_the_whole_set(self):
+        from .tests import play_all
+
+        stranger = make_user(71)
+        with at(T0):
+            services_start = __import__("game.services", fromlist=["x"]).start_next(stranger)
+        client = Client()
+        client.force_login(stranger)
+        self.assertEqual(self.send("anything", client=client).status_code, 403)
+
+    def test_must_be_signed_in(self):
+        self.assertEqual(self.send("anything", client=Client()).status_code, 401)
+
+    def test_staff_can_add_a_suggestion_to_the_pool(self):
+        self.send("Brand New")
+        mod = make_user(72)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        c = Client()
+        c.force_login(mod)
+        page = c.get(f"/staff/questions/{self.q.pk}/").content.decode()
+        self.assertIn("Answers players suggested", page)
+        self.assertIn("Brand New", page)
+        before = self.q.answers.count()
+        key = AnswerSuggestion.objects.get().key
+        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "add"})
+        self.assertEqual(self.q.answers.count(), before + 1)
+        self.assertEqual(AnswerSuggestion.objects.get().status, "added")
+        self.assertNotIn("Answers players suggested", c.get(f"/staff/questions/{self.q.pk}/").content.decode())
+
+    def test_staff_can_dismiss_and_players_cannot_review(self):
+        self.send("Meh")
+        key = AnswerSuggestion.objects.get().key
+        self.assertNotEqual(self.client.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "add"}).status_code, 200)
+        self.assertEqual(AnswerSuggestion.objects.get().status, "pending")
+        mod = make_user(73)
+        roles.set_role(mod, roles.ROLE_MODERATOR)
+        c = Client()
+        c.force_login(mod)
+        before = self.q.answers.count()
+        c.post(f"/staff/questions/{self.q.pk}/suggestions/", {"key": key, "action": "dismiss"})
+        self.assertEqual(AnswerSuggestion.objects.get().status, "dismissed")
+        self.assertEqual(self.q.answers.count(), before)

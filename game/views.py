@@ -75,6 +75,22 @@ def api_answer(request):
     return JsonResponse({**state, "result": result})
 
 
+@api("POST")
+@ratelimit("api_suggest_answer", user=40, ip=120)
+def api_suggest_answer(request):
+    if len(request.body) > 2048:
+        return _error("too_large", "Request too large.", 413)
+    try:
+        payload = json.loads(request.body or b"{}")
+        question_id = payload["question_id"]
+        text = payload.get("text", "")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return _error("bad_request", "Malformed request.", 400)
+    if not isinstance(question_id, int) or isinstance(question_id, bool):
+        return _error("bad_request", "Malformed request.", 400)
+    return JsonResponse(services.suggest_answer(request.user, question_id, text))
+
+
 @api("GET")
 @ratelimit("api_results", user=60, ip=180)
 def api_results(request, day: date):

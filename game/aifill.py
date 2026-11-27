@@ -17,8 +17,9 @@ TARGETS = (100, 300, 1000)
 DEFAULT_TARGET = 100
 MAX_POOL = 1000
 BATCH = 40  # answers asked for per call; the model's reply is limited, so bigger batches get cut off
-SHOWN = 80  # how many existing answers the model is shown (all of them would blow the token limit)
-STALL_BELOW = 4  # fewer new answers than this in a batch means the topic is used up
+SHOWN = 120  # how many existing answers the model is shown (all of them would blow the token limit)
+STALL_BELOW = 3  # a batch that adds fewer new answers than this counts as a stall
+STALL_LIMIT = 3  # this many stalls in a row and the AI is considered out of ideas for the question
 
 
 def _approved_and_unplayed():
@@ -27,16 +28,23 @@ def _approved_and_unplayed():
     )
 
 
+def _below(target: int):
+    return _approved_and_unplayed().annotate(n=Count("answers")).filter(n__lt=min(target, MAX_POOL))
+
+
 def _todo(target: int, retry_full: bool = False):
-    qs = _approved_and_unplayed().annotate(n=Count("answers")).filter(n__lt=min(target, MAX_POOL))
+    qs = _below(target)
     if not retry_full:
-        qs = qs.filter(ai_full=False)
+        qs = qs.filter(ai_stalls__lt=STALL_LIMIT)
     return qs
 
 
 def overview(target: int, retry_full: bool = False) -> dict:
+    below = _below(target)
     return {
         "total": _approved_and_unplayed().count(),
+        "below": below.count(),  # questions with fewer than `target` answers
+        "stuck": below.filter(ai_stalls__gte=STALL_LIMIT).count(),  # of those, ones the AI has run dry on
         "todo": _todo(target, retry_full).count(),
         "target": target,
     }
@@ -69,11 +77,11 @@ def step(target: int, retry_full: bool = False) -> dict:
     merged, added = pool.merge_rows(rows, extra)
     if added:
         pool.add_rows(question, merged)
-    used_up = added < STALL_BELOW or len(merged) >= MAX_POOL
-    if used_up and not question.ai_full:
-        Question.objects.filter(pk=question.pk).update(ai_full=True)
-    elif not used_up and question.ai_full:
-        Question.objects.filter(pk=question.pk).update(ai_full=False)
+    stalled = added < STALL_BELOW
+    stalls = question.ai_stalls + 1 if stalled else 0
+    used_up = stalls >= STALL_LIMIT or len(merged) >= MAX_POOL
+    if stalls != question.ai_stalls:
+        Question.objects.filter(pk=question.pk).update(ai_stalls=stalls)
     return {
         "state": "working",
         "question": question.prompt,

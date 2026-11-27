@@ -49,7 +49,7 @@
           <p class="suggest-item__prompt"><a href="{% url 'staff_question_edit' pk=c.q.pk %}">{{ c.q.prompt }}</a></p>
           <p class="suggest-item__meta">
             {% if c.q.source == "player" %}suggested by {{ c.q.submitted_by.display_name|default:"a player" }}{% elif c.q.source == "generated" %}starter question{% elif c.q.submitted_by %}added by {{ c.q.submitted_by.display_name }}{% else %}staff{% endif %}
-            · {{ c.size }} answer{{ c.size|pluralize }} · {{ c.state }}
+            · {{ c.size }} answer{{ c.size|pluralize }} · {{ c.state }}{% if c.q.player_answers %} · <a href="{% url 'staff_question_edit' pk=c.q.pk %}">{{ c.q.player_answers }} player suggestion{{ c.q.player_answers|pluralize }}</a>{% endif %}
           </p>
           {% if c.preview %}
           <p class="suggest-item__examples">
@@ -88,54 +88,5 @@
     <p class="staff-empty">{% if show == "pending" %}Nothing to review right now.{% elif show == "approved" %}No approved questions yet.{% else %}Nothing denied.{% endif %}</p>
     {% endif %}
   </section>
-
-  {% if can_score and fill and show != "denied" %}
-  <section class="staff-card">
-    <header class="staff-card__head"><h2>Add answers with AI</h2></header>
-    <p class="staff-hint">Asks the AI to add more accepted answers (and spellings) to every approved question that hasn't been played yet. It only ever adds, never removes. It works a batch at a time while this page is open, and you can stop and carry on later. Some questions simply don't have that many real answers, so it stops on its own when it runs out.</p>
-    <div class="staff-fill" data-fill data-url="{% url 'staff_ai_fill' %}" data-token="{{ csrf_token }}">
-      <label for="fill-target">Aim for about</label>
-      <select id="fill-target" data-fill-target>
-        {% for n in fill_targets %}<option value="{{ n }}"{% if n == fill.target %} selected{% endif %}>{{ n }} answers each</option>{% endfor %}
-      </select>
-      <label class="staff-check"><input type="checkbox" data-fill-retry> Also retry questions the AI said it had run out for</label>
-      <p class="staff-fill__summary" data-fill-summary>{{ fill.todo }} of {{ fill.total }} approved question{{ fill.total|pluralize }} below the first target.</p>
-      <div class="staff-score__buttons">
-        <button class="btn btn--pink btn--sm" type="button" data-fill-start{% if not llm_ready %} disabled{% endif %}>Add answers with AI</button>
-        <button class="btn btn--ghost btn--sm" type="button" data-fill-stop hidden>Stop</button>
-      </div>
-      <p class="staff-fill__status" data-fill-status role="status"{% if llm_ready %} hidden{% endif %}>{% if not llm_ready %}No AI key is set up on the server.{% endif %}</p>
-    </div>
-  </section>
-  {% endif %}
-
-  {% if can_score and score_days and show != "denied" %}
-  <section class="staff-card">
-    <header class="staff-card__head"><h2>Calculate scores</h2></header>
-    <p class="staff-hint">Scores are worked out by themselves at 9pm PST / 12am EST. Use this to do it right now, or if the AI failed. “With AI” counts everyone's answers and then lets the AI adjust a rarity by one step. “Without AI” uses the counts only. Players can open their results as soon as it finishes. A day that is still being played will be closed for anyone mid-question.</p>
-    <form method="post" action="{% url 'staff_settle' %}" class="staff-score">{% csrf_token %}
-      <label for="score-day">Day</label>
-      <select id="score-day" name="day">
-        {% for d in score_days %}<option value="{{ d.date|date:'Y-m-d' }}">{{ d.date|date:"D, M j" }}: {{ d.players }} player{{ d.players|pluralize }}, {{ d.state }}</option>{% endfor %}
-      </select>
-      <div class="staff-score__buttons">
-        <button class="btn btn--pink btn--sm" type="submit" name="mode" value="ai">Calculate with AI</button>
-        <button class="btn btn--ghost btn--sm" type="submit" name="mode" value="rules">Calculate without AI</button>
-      </div>
-    </form>
-  </section>
-  {% endif %}
-
-  {% if results and show != "denied" %}
-  <section class="staff-card">
-    <header class="staff-card__head"><h2>Recently scored days</h2></header>
-    <ul class="staff-links">
-      {% for r in results %}
-      <li>{{ r.date|date:"D, M j" }}: {{ r.players }} player{{ r.players|pluralize }}, {% if r.status == "done" %}scored with {% if r.method == "llm" %}AI{% elif r.note == "nothing_to_compare" %}the rules (nothing for the AI to compare){% elif r.note == "ai_failed" %}the rules (the AI didn't answer){% elif r.note == "no_key" %}the rules (no AI key){% else %}the plain rules{% endif %}{% else %}scoring now{% endif %}</li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endif %}
 </div>
 {% endblock %}
-{% block scripts %}<script src="{% static 'js/staff_aifill.js' %}" defer></script>{% endblock %}

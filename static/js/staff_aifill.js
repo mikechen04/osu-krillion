@@ -10,6 +10,13 @@
   const status = box.querySelector("[data-fill-status]");
   let running = false;
 
+  const describe = (d) => {
+    const q = (n) => `${n} approved question${n === 1 ? "" : "s"}`;
+    let text = `${d.below} of ${d.total} approved questions have fewer than ${d.target} answers.`;
+    if (d.below === 1) text = `1 of ${d.total} approved questions has fewer than ${d.target} answers.`;
+    if (d.stuck) text += ` The AI has run out of new ideas for ${d.stuck} of them.`;
+    return text;
+  };
   const say = (text) => { status.textContent = text; status.hidden = !text; };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -45,8 +52,12 @@
       while (running) {
         say("Asking the AI… this takes a few seconds a batch.");
         const data = await batch();
-        summary.textContent = `${data.todo} of ${data.total} approved question${data.total === 1 ? "" : "s"} still below ${data.target}.`;
-        if (data.state === "done") return finish(`All done. ${added} answers added in this run.`);
+        summary.textContent = describe(data);
+        if (data.state === "done") {
+          return finish(data.stuck
+            ? `Finished: ${added} answers added in this run. The AI couldn't find more for ${data.stuck} question${data.stuck === 1 ? "" : "s"}, so those stay below ${data.target}.`
+            : `All done. ${added} answers added in this run.`);
+        }
         if (data.state === "retry") {
           for (let left = data.wait; left > 0 && running; left--) {
             say(`The AI is busy. Trying again in ${left}s…`);
@@ -71,7 +82,7 @@
     // Refresh the "how many are below target" line for the new number without asking the AI anything.
     try {
       const res = await fetch(box.dataset.url + "?target=" + target.value, { credentials: "same-origin" });
-      if (res.ok) { const d = await res.json(); summary.textContent = `${d.todo} of ${d.total} approved questions below ${d.target}.`; }
+      if (res.ok) summary.textContent = describe(await res.json());
     } catch (e) { /* the line just stays as it was */ }
   });
 })();

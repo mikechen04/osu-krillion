@@ -3,5 +3,6 @@
   <a href="{% url 'staff_home' %}?show=approved"{% if tab == "approved" %} aria-current="page"{% endif %}>Approved ({{ counts.approved }})</a>
   <a href="{% url 'staff_home' %}?show=denied"{% if tab == "denied" %} aria-current="page"{% endif %}>Denied ({{ counts.denied }})</a>
   <a href="{% url 'staff_question_new' %}"{% if tab == "add" %} aria-current="page"{% endif %}>Add question</a>
+  {% if can_score %}<a href="{% url 'staff_admin' %}"{% if tab == "admin" %} aria-current="page"{% endif %}>Admin</a>{% endif %}
   {% if is_owner %}<a href="{% url 'staff_team' %}"{% if tab == "team" %} aria-current="page"{% endif %}>Team</a>{% endif %}
 </nav>

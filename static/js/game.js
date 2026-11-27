@@ -11,6 +11,7 @@
     state: root.dataset.stateUrl,
     next: root.dataset.nextUrl,
     answer: root.dataset.answerUrl,
+    suggest: root.dataset.suggestUrl,
     results: root.dataset.resultsUrl,
   };
 
@@ -265,6 +266,35 @@
     return card;
   }
 
+  // After the last answer: a small form per question to suggest answers we should have accepted.
+  function suggestions() {
+    const rows = state.answered.map((a) => {
+      const input = h("input", { type: "text", maxlength: "100", autocomplete: "off", placeholder: "An answer we missed", "aria-label": `Suggest an answer for: ${a.prompt}` });
+      const note = h("p", { class: "muted small suggest-note", role: "status" });
+      const button = h("button", { class: "btn btn--ghost btn--sm", type: "submit" }, "Send");
+      const form = h("form", { class: "suggest-row" }, input, button);
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const text = input.value.trim();
+        if (!text) { note.textContent = "Type an answer first."; return; }
+        button.disabled = true;
+        try {
+          const out = await api(urls.suggest, { question_id: a.question_id, text });
+          input.value = "";
+          note.textContent = out.repeat ? "You already sent that one." : out.left > 0 ? "Thanks! Sent to the team to review. You can send another." : "Thanks! Sent to the team to review.";
+        } catch (err) {
+          note.textContent = err.message;
+        }
+        button.disabled = false;
+      });
+      return h("li", null, h("p", { class: "suggest-q" }, a.prompt), form, note);
+    });
+    return h("details", { class: "suggest-box" },
+      h("summary", null, "Think we missed an answer? Suggest one"),
+      h("p", { class: "muted small" }, "If an answer you tried should have counted, tell us. The team reviews every suggestion. It won’t change anyone’s score for today."),
+      h("ul", { class: "suggest-list" }, rows));
+  }
+
   function screenFinal() {
     const recap = h("ol", { class: "recap" }, state.answered.map((a) =>
       h("li", null,
@@ -279,7 +309,8 @@
       recap,
       h("p", { class: "mt-l" }, "Results reveal in ",
         h("strong", { "data-countdown": "", "data-target": state.next_reset_ms, "data-now": state.server_now_ms }, "--:--:--")),
-      h("p", { class: "muted small" }, "12 am Eastern / 9 pm Pacific, when the next set opens."));
+      h("p", { class: "muted small" }, "12 am Eastern / 9 pm Pacific, when the next set opens."),
+      suggestions());
     if (state.pending_reveal) {
       card.append(h("div", { class: "cta row row--center" },
         h("a", { class: "btn btn--pink", href: urls.results }, "Watch your earlier results")));
