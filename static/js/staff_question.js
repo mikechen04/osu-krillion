@@ -32,6 +32,8 @@
     }
     btn.disabled = true;
     setStatus("Asking the AI for more answers…");
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 50000) : null;
     try {
       const extra = typeof window.llmExtraPayload === "function" ? window.llmExtraPayload(form) : {};
       const res = await fetch(form.dataset.aiAnswersUrl, {
@@ -39,6 +41,7 @@
         headers: { "Content-Type": "application/json", "X-CSRFToken": csrf },
         credentials: "same-origin",
         body: JSON.stringify({ prompt, pool: poolBox.value, ...extra }),
+        signal: ctrl ? ctrl.signal : undefined,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -54,8 +57,13 @@
           : `The AI had nothing new to add${via}.`
       );
     } catch (err) {
-      setStatus("The AI request failed.");
+      if (err && err.name === "AbortError") {
+        setStatus("The AI request timed out. Try again.");
+      } else {
+        setStatus("Network error talking to the server (connection dropped). Try again in a moment.");
+      }
     } finally {
+      if (timer) clearTimeout(timer);
       btn.disabled = false;
     }
   });

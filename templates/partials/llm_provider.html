@@ -1,7 +1,7 @@
 {# Optional second OpenAI-compatible key. Works alongside the server primary (often Groq). #}
 <details class="llm-extra" data-llm-extra>
   <summary>Use another AI provider too</summary>
-  <p class="staff-help">The server already has a primary key{% if llm_ready %} (on){% else %} (none set){% endif %}. Paste another one here and it is tried <strong>first</strong>; if it fails, the server key is used next. For Gemini, pick the Google Gemini preset (uses <code>gemini-3.5-flash-lite</code> — 2.5 models 404 on new keys). It stays in this browser only — never saved on the server.</p>
+  <p class="staff-help">The server already has a primary key{% if llm_ready %} (on){% else %} (none set){% endif %}. Paste another key here — it is tried <strong>first</strong>. Named presets lock the base URL and model to known-good values (Gemini → <code>gemini-3.5-flash-lite</code>). Only Custom lets you edit those. Key stays in this browser only.</p>
   <div class="llm-extra__fields">
     <label for="llm-provider-{{ llm_extra_id|default:'main' }}">Provider</label>
     <select id="llm-provider-{{ llm_extra_id|default:'main' }}" data-llm-provider>

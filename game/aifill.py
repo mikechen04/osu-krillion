@@ -17,6 +17,7 @@ TARGETS = (100, 300, 1000)
 DEFAULT_TARGET = 100
 MAX_POOL = 1000
 BATCH = 40  # answers asked for per call; the model's reply is limited, so bigger batches get cut off
+BATCH_GEMINI = 12  # smaller batches keep Gemini under the short request timeout
 SHOWN = 120  # how many existing answers the model is shown (all of them would blow the token limit)
 STALL_BELOW = 3  # a batch that adds fewer new answers than this counts as a stall
 STALL_LIMIT = 3  # this many stalls in a row and the AI is considered out of ideas for the question
@@ -112,7 +113,8 @@ def step(
 
     rows, _ = pool.parse_pool(pool.pool_text(question))
     size = len(rows)
-    want = min(BATCH, max(5, min(target, MAX_POOL) - size))
+    batch = BATCH_GEMINI if (provider and llm._is_gemini(provider)) else BATCH
+    want = min(batch, max(5, min(target, MAX_POOL) - size))
     shown = rows if size <= SHOWN else random.sample(rows, SHOWN)
     suggestions, via, err = llm.expand_pool_result(question.prompt, shown, want=want, extra=provider)
     if suggestions is None:

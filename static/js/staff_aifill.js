@@ -75,17 +75,30 @@
   }
 
   async function batch() {
-    const res = await fetch(box.dataset.url, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-CSRFToken": box.dataset.token },
-      body: JSON.stringify({
-        target: Number(target.value),
-        retry_full: retry.checked,
-        exclude: excludedIds(),
-        ...extraProvider(),
-      }),
-    });
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 50000) : null;
+    let res;
+    try {
+      res = await fetch(box.dataset.url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": box.dataset.token },
+        body: JSON.stringify({
+          target: Number(target.value),
+          retry_full: retry.checked,
+          exclude: excludedIds(),
+          ...extraProvider(),
+        }),
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("The AI request timed out. Try again — Gemini batches are kept small on purpose.");
+      }
+      throw new Error("Network error talking to the server (connection dropped). Try again in a moment.");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Something went wrong.");
     return data;
