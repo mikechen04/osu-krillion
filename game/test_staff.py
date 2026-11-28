@@ -446,7 +446,16 @@ class LlmHelperTests(TestCase):
         self.assertEqual(parsed["model"], "gpt-4o-mini")
         gemini = llm.parse_extra_provider({"provider": "gemini", "api_key": "AIza"})
         self.assertEqual(gemini["base_url"], "https://generativelanguage.googleapis.com/v1beta/openai")
-        self.assertEqual(gemini["model"], "gemini-2.5-flash-lite")
+        self.assertEqual(gemini["model"], "gemini-3.5-flash-lite")
+        stale = llm.parse_extra_provider(
+            {
+                "provider": "custom",
+                "api_key": "AIza",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "model": "gemini-2.5-flash-lite",
+            }
+        )
+        self.assertEqual(stale["model"], "gemini-3.5-flash-lite")
         custom = llm.parse_extra_provider(
             {"provider": "custom", "api_key": "k", "base_url": "https://x.test/v1/", "model": "m"}
         )
@@ -620,18 +629,39 @@ class AiFillTests(TestCase):
         self.assertIn("prompt", data["questions"][0])
 
     @override_settings(LLM_API_KEY="k")
-    def test_gemini_calls_disable_thinking(self):
+    def test_gemini_calls_use_minimal_thinking_on_3x(self):
         good = mock.Mock(status_code=200)
         good.json.return_value = {"choices": [{"message": {"content": '{"answers": []}'}}]}
         extra = {
             "api_key": "AIza",
             "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-            "model": "gemini-2.5-flash-lite",
+            "model": "gemini-3.5-flash-lite",
         }
         with mock.patch("game.llm.requests.post", return_value=good) as post:
             data, via, err = llm._chat_with_via("s", "u", attempts=1, extra=extra)
         self.assertEqual((data, via, err), ({"answers": []}, "generativelanguage.googleapis.com", ""))
-        self.assertEqual(post.call_args.kwargs["json"]["reasoning_effort"], "none")
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(body["reasoning_effort"], "minimal")
+
+    @override_settings(LLM_API_KEY="")
+    def test_gemini_404_retries_with_default_model(self):
+        missing = mock.Mock(status_code=404)
+        missing.json.return_value = {"error": {"message": "no longer available to new users", "status": "NOT_FOUND"}}
+        missing.text = ""
+        good = mock.Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '{"answers": []}'}}]}
+        # Bypass alias rewrite so we exercise the 404 retry path.
+        extra = {
+            "api_key": "AIza",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "model": "gemini-legacy-test",
+        }
+        with mock.patch("game.llm.requests.post", side_effect=[missing, good]) as post:
+            data, via, err = llm._chat_with_via("s", "u", attempts=2, extra=extra)
+        self.assertEqual((data, via, err), ({"answers": []}, "generativelanguage.googleapis.com", ""))
+        self.assertEqual(post.call_args_list[0].kwargs["json"]["model"], "gemini-legacy-test")
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["model"], "gemini-3.5-flash-lite")
 
     def test_get_gives_the_count_for_a_target(self):
         data = self.client.get("/staff/ai-fill/?target=300").json()

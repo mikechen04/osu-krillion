@@ -4,7 +4,7 @@
   const PRESETS = {
     gemini: {
       base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-      model: "gemini-2.5-flash-lite",
+      model: "gemini-3.5-flash-lite",
     },
     openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
     openrouter: { base_url: "https://openrouter.ai/api/v1", model: "openai/gpt-oss-20b:free" },
@@ -12,6 +12,14 @@
     groq: { base_url: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-20b" },
   };
   const STORE = "krillion.llm.extra";
+  // New AI Studio keys 404 on Gemini 2.5 ("not available to new users").
+  const GEMINI_MODEL_ALIASES = {
+    "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash": "gemini-3.8-flash",
+    "gemini-2.0-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-2.0-flash": "gemini-3.8-flash",
+    "gemini-1.5-flash": "gemini-3.5-flash-lite",
+  };
 
   function readStore() {
     try {
@@ -59,8 +67,11 @@
     }
     if (saved.api_key) key.value = saved.api_key;
     if (saved.base_url) base.value = saved.base_url;
-    if (saved.model) model.value = saved.model;
+    if (saved.model) model.value = GEMINI_MODEL_ALIASES[saved.model] || saved.model;
     applyPreset(box, provider.value, Boolean(saved.base_url || saved.model));
+    if (provider.value === "gemini" && GEMINI_MODEL_ALIASES[model.value]) {
+      model.value = GEMINI_MODEL_ALIASES[model.value];
+    }
 
     const persist = () => {
       writeStore({
