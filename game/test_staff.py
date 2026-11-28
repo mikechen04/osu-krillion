@@ -444,7 +444,10 @@ class LlmHelperTests(TestCase):
         self.assertEqual(parsed["api_key"], "sk-x")
         self.assertEqual(parsed["base_url"], "https://api.openai.com/v1")
         self.assertEqual(parsed["model"], "gpt-4o-mini")
-        gemini = llm.parse_extra_provider({"provider": "gemini", "api_key": "AIza"})
+        gemini = llm.parse_extra_provider(
+            {"provider": "gemini", "api_key": "AIza", "model": "gemini-2.5-flash-lite"}
+        )
+        # Named presets ignore stale model/url from the browser and use concrete known-good values.
         self.assertEqual(gemini["base_url"], "https://generativelanguage.googleapis.com/v1beta/openai")
         self.assertEqual(gemini["model"], "gemini-3.5-flash-lite")
         stale = llm.parse_extra_provider(
@@ -643,6 +646,8 @@ class AiFillTests(TestCase):
         body = post.call_args.kwargs["json"]
         self.assertEqual(body["model"], "gemini-3.5-flash-lite")
         self.assertEqual(body["reasoning_effort"], "minimal")
+        self.assertNotIn("response_format", body)
+        self.assertLessEqual(body["max_tokens"], 2048)
 
     @override_settings(LLM_API_KEY="")
     def test_gemini_404_retries_with_default_model(self):

@@ -147,15 +147,22 @@ def fallback_provider() -> dict[str, str] | None:
 
 
 def parse_extra_provider(payload: dict | None) -> dict[str, str] | None:
-    """Pull a staff-supplied secondary provider out of a JSON body. Returns None if incomplete."""
+    """Pull a staff-supplied secondary provider out of a JSON body. Returns None if incomplete.
+
+    Named presets (gemini, openai, …) lock base URL + model to the known-good values so a stale
+    browser field can't send a dead model id. Only `custom` honours free-form URL/model.
+    """
     if not isinstance(payload, dict):
         return None
     key = payload.get("api_key") or payload.get("llm_api_key") or ""
     if not str(key).strip():
         return None
-    preset = PROVIDER_PRESETS.get(str(payload.get("provider") or "").strip().lower())
-    base = payload.get("base_url") or payload.get("llm_base_url") or (preset["base_url"] if preset else "")
-    model = payload.get("model") or payload.get("llm_model") or (preset["model"] if preset else "")
+    name = str(payload.get("provider") or "").strip().lower()
+    preset = PROVIDER_PRESETS.get(name)
+    if preset and name != "custom":
+        return _provider(str(key), preset["base_url"], preset["model"])
+    base = payload.get("base_url") or payload.get("llm_base_url") or ""
+    model = payload.get("model") or payload.get("llm_model") or ""
     return _provider(str(key), str(base or ""), str(model or ""))
 
 
@@ -223,18 +230,40 @@ def _http_error_detail(resp: requests.Response) -> str:
     return f"HTTP {resp.status_code}"
 
 
+# Keep each staff HTTP request short: long multi-attempt chains get killed by the host/proxy and
+# show up in the browser as a bare "NetworkError when attempting to fetch resource".
+GEMINI_ATTEMPTS = 2
+GEMINI_TIMEOUT = 18
+GEMINI_MAX_TOKENS = 2048
+DEFAULT_ATTEMPTS = 2
+DEFAULT_TIMEOUT = 20
+DEFAULT_MAX_TOKENS = 2800
+
+
+def _call_profile(provider: dict[str, str], *, attempts: int, timeout: int, max_tokens: int) -> tuple[int, int, int]:
+    """Concrete per-provider budgets (Gemini is stricter so the page request finishes cleanly)."""
+    if _is_gemini(provider):
+        return (
+            min(attempts, GEMINI_ATTEMPTS),
+            min(timeout, GEMINI_TIMEOUT),
+            min(max_tokens, GEMINI_MAX_TOKENS),
+        )
+    return attempts, timeout, max_tokens
+
+
 def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int, timeout: int, max_tokens: int) -> tuple[dict | None, str]:
     """Ask one provider. Returns (data, error). Retries; drops JSON mode if rejected."""
     url = provider["base_url"] + "/chat/completions"
     headers = {"Authorization": f"Bearer {provider['api_key']}", "Content-Type": "application/json"}
     model = provider["model"]
     gemini = _is_gemini(provider)
+    attempts, timeout, max_tokens = _call_profile(provider, attempts=attempts, timeout=timeout, max_tokens=max_tokens)
     last_error = ""
     for attempt in range(attempts):
         body: dict[str, Any] = {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": max_tokens,  # Groq counts this against the per-minute token limit, so keep it modest
+            "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -243,16 +272,17 @@ def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int
         if "gpt-oss" in str(model):
             body["reasoning_effort"] = "low"  # less hidden "thinking", so replies are faster and use less quota
         elif gemini:
-            # 2.5 can turn thinking off; 3.x/4.x cannot — use the lowest effort so the reply fits in max_tokens.
+            # Concrete Gemini OpenAI-compat knobs. 3.x can't fully disable thinking; keep it minimal.
             body["reasoning_effort"] = "none" if model.startswith("gemini-2.5") else "minimal"
-        if attempt == 0:  # JSON mode first; some models reject it intermittently, so later tries go without
+        # Gemini is happier without response_format (prompt already demands JSON). Others try JSON mode first.
+        if not gemini and attempt == 0:
             body["response_format"] = {"type": "json_object"}
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 429:
                 last_error = f"{provider_label(provider)} rate limited (HTTP 429)"
                 log.warning("LLM rate limited (HTTP 429) at %s", provider["base_url"])
-                time.sleep(1 + attempt)  # short pause; another provider may still be free
+                time.sleep(0.4)  # brief pause then hand off / retry — don't burn the request budget
                 continue
             if resp.status_code in (401, 403):
                 last_error = f"{provider_label(provider)} {_http_error_detail(resp)}"
@@ -279,6 +309,10 @@ def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int
                 last_error = f"{provider_label(provider)} reply wasn't usable JSON"
                 continue
             return data, ""
+        except requests.Timeout:
+            last_error = f"{provider_label(provider)} timed out after {timeout}s"
+            log.warning("LLM timed out at %s after %ss", provider["base_url"], timeout)
+            continue
         except (requests.RequestException, KeyError, IndexError, ValueError, TypeError) as exc:
             last_error = f"{provider_label(provider)} error: {exc.__class__.__name__}"
             log.warning("LLM call errored at %s", provider["base_url"], exc_info=True)
@@ -290,9 +324,9 @@ def _chat_with_via(
     system: str,
     user: str,
     *,
-    attempts: int = 3,
-    timeout: int = 45,
-    max_tokens: int = 4000,
+    attempts: int = DEFAULT_ATTEMPTS,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     extra: dict[str, str] | None = None,
 ) -> tuple[dict | None, str, str]:
     """Ask for a JSON object. Tries each configured provider in turn (UI key first, then server).
@@ -314,9 +348,9 @@ def _chat_json(
     system: str,
     user: str,
     *,
-    attempts: int = 3,
-    timeout: int = 45,
-    max_tokens: int = 4000,
+    attempts: int = DEFAULT_ATTEMPTS,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     extra: dict[str, str] | None = None,
 ) -> dict | None:
     data, _via, _err = _chat_with_via(
@@ -365,12 +399,14 @@ def expand_pool_result(
 ) -> tuple[list[dict] | None, str, str]:
     """Like expand_pool, plus host label and a short error when nothing usable came back."""
     have = ", ".join(row["text"] for row in existing) or "(none yet)"
-    # Gemini thinking (when not disabled) can eat a small budget; give pool fills a bit more room.
-    tokens = 4000 if (extra and _is_gemini(extra)) else 2800
+    # Concrete budgets so one staff click can't hang long enough for the proxy to drop the socket.
+    gemini = bool(extra and _is_gemini(extra))
     data, via, err = _chat_with_via(
         POOL_SYSTEM,
         f"Question: {prompt}\nAlready accepted: {have}\nGive up to {want} more answers.",
-        max_tokens=tokens,
+        attempts=GEMINI_ATTEMPTS if gemini else DEFAULT_ATTEMPTS,
+        timeout=GEMINI_TIMEOUT if gemini else DEFAULT_TIMEOUT,
+        max_tokens=GEMINI_MAX_TOKENS if gemini else DEFAULT_MAX_TOKENS,
         extra=extra,
     )
     if not data or not isinstance(data.get("answers"), list):

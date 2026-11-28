@@ -1044,6 +1044,11 @@ table.data th { color: var(--muted); font-size: 0.875rem; font-weight: 600; }
   width: 100%;
   max-width: 100%;
 }
+.llm-extra__fields input.is-locked {
+  opacity: 0.85;
+  background: var(--surface, var(--bg));
+  cursor: default;
+}
 .q-form__answers-head + .llm-extra { margin-bottom: 12px; }
 .suggest-box { margin: 24px auto 0; max-width: 560px; text-align: left; border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
 .suggest-box summary { cursor: pointer; font-weight: 600; }

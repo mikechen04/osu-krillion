@@ -35,23 +35,40 @@
     } catch (e) { /* private mode / quota — fields still work for this page load */ }
   }
 
-  function applyPreset(box, name, keepCustom) {
-    const preset = PRESETS[name];
+  function lockPresetFields(box, name) {
     const base = box.querySelector("[data-llm-base]");
     const model = box.querySelector("[data-llm-model]");
-    if (!preset) return;
-    if (!keepCustom || !base.value) base.value = preset.base_url;
-    if (!keepCustom || !model.value) model.value = preset.model;
+    const preset = PRESETS[name];
+    const locked = Boolean(preset);
+    if (preset) {
+      base.value = preset.base_url;
+      model.value = preset.model;
+    }
+    base.readOnly = locked;
+    model.readOnly = locked;
+    base.classList.toggle("is-locked", locked);
+    model.classList.toggle("is-locked", locked);
+  }
+
+  function applyPreset(box, name) {
+    lockPresetFields(box, name);
   }
 
   function payloadFrom(box) {
     const key = (box.querySelector("[data-llm-key]")?.value || "").trim();
     if (!key) return {};
+    const name = box.querySelector("[data-llm-provider]")?.value || "custom";
+    const preset = PRESETS[name];
+    // Named presets always send the concrete known-good URL + model (ignore stale field text).
+    if (preset) {
+      return { provider: name, api_key: key, base_url: preset.base_url, model: preset.model };
+    }
     return {
-      provider: box.querySelector("[data-llm-provider]")?.value || "custom",
+      provider: "custom",
       api_key: key,
       base_url: (box.querySelector("[data-llm-base]")?.value || "").trim(),
-      model: (box.querySelector("[data-llm-model]")?.value || "").trim(),
+      model: GEMINI_MODEL_ALIASES[(box.querySelector("[data-llm-model]")?.value || "").trim()]
+        || (box.querySelector("[data-llm-model]")?.value || "").trim(),
     };
   }
 
@@ -66,28 +83,29 @@
       provider.value = saved.provider;
     }
     if (saved.api_key) key.value = saved.api_key;
-    if (saved.base_url) base.value = saved.base_url;
-    if (saved.model) model.value = GEMINI_MODEL_ALIASES[saved.model] || saved.model;
-    applyPreset(box, provider.value, Boolean(saved.base_url || saved.model));
-    if (provider.value === "gemini" && GEMINI_MODEL_ALIASES[model.value]) {
-      model.value = GEMINI_MODEL_ALIASES[model.value];
+    applyPreset(box, provider.value);
+    if (provider.value === "custom") {
+      if (saved.base_url) base.value = saved.base_url;
+      if (saved.model) model.value = GEMINI_MODEL_ALIASES[saved.model] || saved.model;
     }
 
     const persist = () => {
+      const payload = payloadFrom(box);
       writeStore({
         provider: provider.value,
         api_key: key.value,
-        base_url: base.value,
-        model: model.value,
+        base_url: payload.base_url || base.value,
+        model: payload.model || model.value,
       });
     };
 
     provider.addEventListener("change", () => {
-      applyPreset(box, provider.value, false);
+      applyPreset(box, provider.value);
       persist();
     });
     for (const el of [key, base, model]) el.addEventListener("change", persist);
     for (const el of [key, base, model]) el.addEventListener("input", persist);
+    persist();
 
     box._llmPayload = () => payloadFrom(box);
   }
