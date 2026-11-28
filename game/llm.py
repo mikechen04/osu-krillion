@@ -88,12 +88,23 @@ def parse_example_line(line: str) -> tuple[str, int | None]:
 
 # Staff can paste a second OpenAI-compatible key in the UI. These presets fill base URL + model;
 # anything else is "custom". Keys are never stored server-side — they ride along on each request.
+# New AI Studio keys get HTTP 404 on Gemini 2.5 ("no longer available to new users").
+GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL_ALIASES = {
+    "gemini-2.5-flash-lite": GEMINI_DEFAULT_MODEL,
+    "gemini-2.5-flash": "gemini-3.8-flash",
+    "gemini-2.5-pro": "gemini-3.1-pro-preview",
+    "gemini-2.0-flash-lite": GEMINI_DEFAULT_MODEL,
+    "gemini-2.0-flash": "gemini-3.8-flash",
+    "gemini-1.5-flash": GEMINI_DEFAULT_MODEL,
+    "gemini-1.5-pro": "gemini-3.1-pro-preview",
+}
+
 PROVIDER_PRESETS = {
     "gemini": {
         "label": "Google Gemini",
-        # flash-lite: free-tier friendly; reasoning_effort=none stops thinking from eating the reply
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemini-2.5-flash-lite",
+        "model": GEMINI_DEFAULT_MODEL,
     },
     "openai": {"label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
     "openrouter": {
@@ -106,15 +117,20 @@ PROVIDER_PRESETS = {
 }
 
 
+def _normalize_gemini_model(model: str) -> str:
+    name = (model or "").strip()
+    return GEMINI_MODEL_ALIASES.get(name, name) or GEMINI_DEFAULT_MODEL
+
+
 def _provider(key: str, base_url: str, model: str) -> dict[str, str] | None:
     key = (key or "").strip()
     if not key:
         return None
-    return {
-        "api_key": key,
-        "base_url": (base_url or "https://api.openai.com/v1").strip().rstrip("/") or "https://api.openai.com/v1",
-        "model": (model or "gpt-4o-mini").strip() or "gpt-4o-mini",
-    }
+    base = (base_url or "https://api.openai.com/v1").strip().rstrip("/") or "https://api.openai.com/v1"
+    model = (model or "gpt-4o-mini").strip() or "gpt-4o-mini"
+    if "generativelanguage.googleapis.com" in base or model.lower().startswith("gemini"):
+        model = _normalize_gemini_model(model)
+    return {"api_key": key, "base_url": base, "model": model}
 
 
 def primary_provider() -> dict[str, str] | None:
@@ -227,8 +243,8 @@ def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int
         if "gpt-oss" in str(model):
             body["reasoning_effort"] = "low"  # less hidden "thinking", so replies are faster and use less quota
         elif gemini:
-            # 2.5 models default to thinking; that can spend the whole max_tokens budget and return empty content.
-            body["reasoning_effort"] = "none"
+            # 2.5 can turn thinking off; 3.x/4.x cannot — use the lowest effort so the reply fits in max_tokens.
+            body["reasoning_effort"] = "none" if model.startswith("gemini-2.5") else "minimal"
         if attempt == 0:  # JSON mode first; some models reject it intermittently, so later tries go without
             body["response_format"] = {"type": "json_object"}
         try:
@@ -242,6 +258,12 @@ def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int
                 last_error = f"{provider_label(provider)} {_http_error_detail(resp)}"
                 log.warning("LLM auth failed with HTTP %s at %s", resp.status_code, provider["base_url"])
                 return None, last_error  # bad key — don't burn retries
+            if resp.status_code == 404 and gemini and model != GEMINI_DEFAULT_MODEL:
+                # Stale model id in the browser (e.g. gemini-2.5-flash-lite) — swap and retry once.
+                log.warning("LLM Gemini model %s 404; retrying as %s", model, GEMINI_DEFAULT_MODEL)
+                model = GEMINI_DEFAULT_MODEL
+                last_error = f"{provider_label(provider)} model not found; retrying {GEMINI_DEFAULT_MODEL}"
+                continue
             if resp.status_code >= 400:
                 last_error = f"{provider_label(provider)} {_http_error_detail(resp)}"
                 log.warning("LLM call failed with HTTP %s at %s", resp.status_code, provider["base_url"])
