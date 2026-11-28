@@ -20,12 +20,16 @@
   const say = (text) => { status.textContent = text; status.hidden = !text; };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  function extraProvider() {
+    return typeof window.llmExtraPayload === "function" ? window.llmExtraPayload(box) : {};
+  }
+
   async function batch() {
     const res = await fetch(box.dataset.url, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-CSRFToken": box.dataset.token },
-      body: JSON.stringify({ target: Number(target.value), retry_full: retry.checked }),
+      body: JSON.stringify({ target: Number(target.value), retry_full: retry.checked, ...extraProvider() }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Something went wrong.");

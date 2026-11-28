@@ -58,7 +58,7 @@ def clean_target(value) -> int:
     return value if value in TARGETS else DEFAULT_TARGET
 
 
-def step(target: int, retry_full: bool = False) -> dict:
+def step(target: int, retry_full: bool = False, *, provider: dict | None = None) -> dict:
     """One batch for one question. -> {"state": "working" | "retry" | "done", ...progress}"""
     target = clean_target(target)
     question = _todo(target, retry_full).order_by("n", "id").first()
@@ -69,12 +69,12 @@ def step(target: int, retry_full: bool = False) -> dict:
     size = len(rows)
     want = min(BATCH, max(5, min(target, MAX_POOL) - size))
     shown = rows if size <= SHOWN else random.sample(rows, SHOWN)
-    extra = llm.expand_pool(question.prompt, shown, want=want)
-    if extra is None:
+    suggestions = llm.expand_pool(question.prompt, shown, want=want, extra=provider)
+    if suggestions is None:
         # No answer from the model (busy, or out of quota for this minute). The page waits and tries again.
         return {"state": "retry", "wait": 25, "question": question.prompt, "size": size, **overview(target, retry_full)}
 
-    merged, added = pool.merge_rows(rows, extra)
+    merged, added = pool.merge_rows(rows, suggestions)
     if added:
         pool.add_rows(question, merged)
     stalled = added < STALL_BELOW

@@ -37,11 +37,11 @@
         <a href="{% url 'leaderboard' %}"{% if current == 'leaderboard' %} aria-current="page"{% endif %}>Leaderboard</a>
         <a href="{% url 'suggest' %}"{% if current == 'suggest' %} aria-current="page"{% endif %}>Suggest</a>
         <a href="{% url 'faq' %}"{% if current == 'faq' %} aria-current="page"{% endif %}>FAQ</a>
+        {% if user.is_authenticated and user.is_moderator %}<a href="{% url 'staff_home' %}"{% if current == 'staff_home' or current == 'staff_question_new' or current == 'staff_question_edit' or current == 'staff_admin' or current == 'staff_team' %} aria-current="page"{% endif %}>Staff</a>{% endif %}
       </nav>
       {% endwith %}
       <div class="nav__user">
         {% if user.is_authenticated %}
-          {% if user.is_moderator %}<a class="btn btn--ghost btn--sm" href="{% url 'staff_home' %}">Staff</a>{% endif %}
           <a class="chip" href="{% url 'account' %}" title="Your account">
             {% include "partials/avatar.html" with u=user size="sm" %}<span class="chip__name">{{ user.display_name }}</span>
           </a>

@@ -40,6 +40,7 @@
           <button type="button" class="btn btn--ghost btn--sm" data-ai-answers>Add more with AI</button>
         </div>
       </div>
+      {% include "partials/llm_provider.html" with llm_extra_id="answers" %}
       <p class="staff-help" data-ai-answers-status hidden></p>
 
       <div class="field">
@@ -108,5 +109,6 @@
 </div>
 {% endblock %}
 {% block scripts %}
+<script src="{% static 'js/llm_provider.js' %}" defer></script>
 <script src="{% static 'js/staff_question.js' %}" defer></script>
 {% endblock %}

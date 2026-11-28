@@ -33,11 +33,12 @@
     btn.disabled = true;
     setStatus("Asking the AI for more answers…");
     try {
+      const extra = typeof window.llmExtraPayload === "function" ? window.llmExtraPayload(form) : {};
       const res = await fetch(form.dataset.aiAnswersUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRFToken": csrf },
         credentials: "same-origin",
-        body: JSON.stringify({ prompt, pool: poolBox.value }),
+        body: JSON.stringify({ prompt, pool: poolBox.value, ...extra }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {

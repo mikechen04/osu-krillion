@@ -86,9 +86,74 @@ def parse_example_line(line: str) -> tuple[str, int | None]:
 # Calling the model
 # ---------------------------------------------------------------------------
 
+# Staff can paste a second OpenAI-compatible key in the UI. These presets fill base URL + model;
+# anything else is "custom". Keys are never stored server-side — they ride along on each request.
+PROVIDER_PRESETS = {
+    "openai": {"label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
+    "openrouter": {
+        "label": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-oss-20b:free",
+    },
+    "together": {"label": "Together", "base_url": "https://api.together.ai/v1", "model": "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo"},
+    "groq": {"label": "Groq", "base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-20b"},
+}
 
-def llm_configured() -> bool:
-    return bool(settings.LLM_API_KEY)
+
+def _provider(key: str, base_url: str, model: str) -> dict[str, str] | None:
+    key = (key or "").strip()
+    if not key:
+        return None
+    return {
+        "api_key": key,
+        "base_url": (base_url or "https://api.openai.com/v1").strip().rstrip("/") or "https://api.openai.com/v1",
+        "model": (model or "gpt-4o-mini").strip() or "gpt-4o-mini",
+    }
+
+
+def primary_provider() -> dict[str, str] | None:
+    return _provider(settings.LLM_API_KEY, settings.LLM_BASE_URL, settings.LLM_MODEL)
+
+
+def fallback_provider() -> dict[str, str] | None:
+    """Optional second key from the environment (works alongside the primary / UI key)."""
+    return _provider(
+        getattr(settings, "LLM_FALLBACK_API_KEY", "") or "",
+        getattr(settings, "LLM_FALLBACK_BASE_URL", "") or "https://api.openai.com/v1",
+        getattr(settings, "LLM_FALLBACK_MODEL", "") or "gpt-4o-mini",
+    )
+
+
+def parse_extra_provider(payload: dict | None) -> dict[str, str] | None:
+    """Pull a staff-supplied secondary provider out of a JSON body. Returns None if incomplete."""
+    if not isinstance(payload, dict):
+        return None
+    key = payload.get("api_key") or payload.get("llm_api_key") or ""
+    if not str(key).strip():
+        return None
+    preset = PROVIDER_PRESETS.get(str(payload.get("provider") or "").strip().lower())
+    base = payload.get("base_url") or payload.get("llm_base_url") or (preset["base_url"] if preset else "")
+    model = payload.get("model") or payload.get("llm_model") or (preset["model"] if preset else "")
+    return _provider(str(key), str(base or ""), str(model or ""))
+
+
+def providers(*, extra: dict[str, str] | None = None) -> list[dict[str, str]]:
+    """Primary (env) then staff/extra then env fallback. Deduped by (base_url, key) so both can run hand-in-hand."""
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for provider in (primary_provider(), extra, fallback_provider()):
+        if not provider:
+            continue
+        stamp = (provider["base_url"], provider["api_key"])
+        if stamp in seen:
+            continue
+        seen.add(stamp)
+        out.append(provider)
+    return out
+
+
+def llm_configured(*, extra: dict[str, str] | None = None) -> bool:
+    return bool(providers(extra=extra))
 
 
 def _extract_json(text: str) -> Any:
@@ -108,16 +173,14 @@ def _extract_json(text: str) -> Any:
     return None
 
 
-def _chat_json(system: str, user: str, *, attempts: int = 3, timeout: int = 45, max_tokens: int = 4000) -> dict | None:
-    """Ask for a JSON object. Retries, and falls back to a plain call if JSON mode is rejected.
-    Returns None when there is no key or nothing usable came back (callers fall back)."""
-    if not llm_configured():
-        return None
-    url = settings.LLM_BASE_URL.rstrip("/") + "/chat/completions"
-    headers = {"Authorization": f"Bearer {settings.LLM_API_KEY}", "Content-Type": "application/json"}
+def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int, timeout: int, max_tokens: int) -> dict | None:
+    """Ask one provider. Retries, and falls back to a plain call if JSON mode is rejected."""
+    url = provider["base_url"] + "/chat/completions"
+    headers = {"Authorization": f"Bearer {provider['api_key']}", "Content-Type": "application/json"}
+    model = provider["model"]
     for attempt in range(attempts):
         body: dict[str, Any] = {
-            "model": settings.LLM_MODEL,
+            "model": model,
             "temperature": 0.2,
             "max_tokens": max_tokens,  # Groq counts this against the per-minute token limit, so keep it modest
             "messages": [
@@ -125,24 +188,45 @@ def _chat_json(system: str, user: str, *, attempts: int = 3, timeout: int = 45, 
                 {"role": "user", "content": user},
             ],
         }
-        if "gpt-oss" in str(settings.LLM_MODEL):
+        if "gpt-oss" in str(model):
             body["reasoning_effort"] = "low"  # less hidden "thinking", so replies are faster and use less quota
         if attempt == 0:  # JSON mode first; some models reject it intermittently, so later tries go without
             body["response_format"] = {"type": "json_object"}
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 429:
-                log.warning("LLM rate limited (HTTP 429)")
-                time.sleep(2 + attempt * 2)
+                log.warning("LLM rate limited (HTTP 429) at %s", provider["base_url"])
+                time.sleep(1 + attempt)  # short pause; another provider may still be free
                 continue
             if resp.status_code >= 400:
-                log.warning("LLM call failed with HTTP %s", resp.status_code)
+                log.warning("LLM call failed with HTTP %s at %s", resp.status_code, provider["base_url"])
                 continue
             data = _extract_json(resp.json()["choices"][0]["message"]["content"])
         except (requests.RequestException, KeyError, IndexError, ValueError, TypeError):
-            log.warning("LLM call errored", exc_info=True)
+            log.warning("LLM call errored at %s", provider["base_url"], exc_info=True)
             continue
         if isinstance(data, dict):
+            return data
+    return None
+
+
+def _chat_json(
+    system: str,
+    user: str,
+    *,
+    attempts: int = 3,
+    timeout: int = 45,
+    max_tokens: int = 4000,
+    extra: dict[str, str] | None = None,
+) -> dict | None:
+    """Ask for a JSON object. Tries each configured provider in turn so a rate-limited Groq key
+    can hand off to a staff-supplied OpenAI/OpenRouter/etc. key (and back)."""
+    chain = providers(extra=extra)
+    if not chain:
+        return None
+    for provider in chain:
+        data = _chat_one(provider, system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens)
+        if data is not None:
             return data
     return None
 
@@ -165,7 +249,13 @@ POOL_SYSTEM = (
 )
 
 
-def expand_pool(prompt: str, existing: list[dict], want: int = 20) -> list[dict] | None:
+def expand_pool(
+    prompt: str,
+    existing: list[dict],
+    want: int = 20,
+    *,
+    extra: dict[str, str] | None = None,
+) -> list[dict] | None:
     """Suggest extra answers. `existing` is [{"text", "aliases": [...]}]. Returns only NEW entries
     (plus extra aliases for existing ones under the same text), or None if the model is unavailable."""
     have = ", ".join(row["text"] for row in existing) or "(none yet)"
@@ -173,6 +263,7 @@ def expand_pool(prompt: str, existing: list[dict], want: int = 20) -> list[dict]
         POOL_SYSTEM,
         f"Question: {prompt}\nAlready accepted: {have}\nGive up to {want} more answers.",
         max_tokens=2800,
+        extra=extra,
     )
     if not data or not isinstance(data.get("answers"), list):
         return None
