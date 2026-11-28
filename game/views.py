@@ -14,7 +14,7 @@ from django.views.decorators.http import require_GET, require_http_methods
 
 from core.ratelimit import ratelimit
 
-from . import clock, leaderboard, services, settlement
+from . import clock, leaderboard, scheduling, services, settlement
 from .models import Attempt
 from .tiers import MAX_POINTS, TIERS, tier_info
 
@@ -118,6 +118,7 @@ def internal_settle(request):
     given = request.headers.get("Authorization", "").removeprefix("Bearer ").strip() or request.GET.get("token", "")
     if not token or not hmac.compare_digest(given.encode(), token.encode()):
         raise Http404
+    scheduling.ensure_day(clock.today(), allow_random=True)  # also makes sure the new day has its questions
     done = settlement.settle_all()
     return JsonResponse({"settled": [d.isoformat() for d in done]})
 
