@@ -89,6 +89,11 @@ def parse_example_line(line: str) -> tuple[str, int | None]:
 # Staff can paste a second OpenAI-compatible key in the UI. These presets fill base URL + model;
 # anything else is "custom". Keys are never stored server-side — they ride along on each request.
 PROVIDER_PRESETS = {
+    "gemini": {
+        "label": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-2.5-flash",
+    },
     "openai": {"label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
     "openrouter": {
         "label": "OpenRouter",
@@ -137,11 +142,17 @@ def parse_extra_provider(payload: dict | None) -> dict[str, str] | None:
     return _provider(str(key), str(base or ""), str(model or ""))
 
 
+def provider_label(provider: dict[str, str]) -> str:
+    """Short host name for status lines (never includes the key)."""
+    host = provider.get("base_url", "").removeprefix("https://").removeprefix("http://").split("/")[0]
+    return host or provider.get("model", "ai")
+
+
 def providers(*, extra: dict[str, str] | None = None) -> list[dict[str, str]]:
-    """Primary (env) then staff/extra then env fallback. Deduped by (base_url, key) so both can run hand-in-hand."""
+    """Staff-pasted key first (so it actually gets used), then server primary, then env fallback."""
     out: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for provider in (primary_provider(), extra, fallback_provider()):
+    for provider in (extra, primary_provider(), fallback_provider()):
         if not provider:
             continue
         stamp = (provider["base_url"], provider["api_key"])
@@ -210,6 +221,27 @@ def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int
     return None
 
 
+def _chat_with_via(
+    system: str,
+    user: str,
+    *,
+    attempts: int = 3,
+    timeout: int = 45,
+    max_tokens: int = 4000,
+    extra: dict[str, str] | None = None,
+) -> tuple[dict | None, str]:
+    """Ask for a JSON object. Tries each configured provider in turn (UI key first, then server).
+    Returns (data, host_label) so staff can see which key answered."""
+    chain = providers(extra=extra)
+    if not chain:
+        return None, ""
+    for provider in chain:
+        data = _chat_one(provider, system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens)
+        if data is not None:
+            return data, provider_label(provider)
+    return None, ""
+
+
 def _chat_json(
     system: str,
     user: str,
@@ -219,16 +251,10 @@ def _chat_json(
     max_tokens: int = 4000,
     extra: dict[str, str] | None = None,
 ) -> dict | None:
-    """Ask for a JSON object. Tries each configured provider in turn so a rate-limited Groq key
-    can hand off to a staff-supplied OpenAI/OpenRouter/etc. key (and back)."""
-    chain = providers(extra=extra)
-    if not chain:
-        return None
-    for provider in chain:
-        data = _chat_one(provider, system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens)
-        if data is not None:
-            return data
-    return None
+    data, _via = _chat_with_via(
+        system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens, extra=extra
+    )
+    return data
 
 
 def _clean(text: Any, limit: int = 100) -> str:
@@ -258,15 +284,27 @@ def expand_pool(
 ) -> list[dict] | None:
     """Suggest extra answers. `existing` is [{"text", "aliases": [...]}]. Returns only NEW entries
     (plus extra aliases for existing ones under the same text), or None if the model is unavailable."""
+    rows, _via = expand_pool_result(prompt, existing, want=want, extra=extra)
+    return rows
+
+
+def expand_pool_result(
+    prompt: str,
+    existing: list[dict],
+    want: int = 20,
+    *,
+    extra: dict[str, str] | None = None,
+) -> tuple[list[dict] | None, str]:
+    """Like expand_pool, plus a short host label for which provider answered (empty on failure)."""
     have = ", ".join(row["text"] for row in existing) or "(none yet)"
-    data = _chat_json(
+    data, via = _chat_with_via(
         POOL_SYSTEM,
         f"Question: {prompt}\nAlready accepted: {have}\nGive up to {want} more answers.",
         max_tokens=2800,
         extra=extra,
     )
     if not data or not isinstance(data.get("answers"), list):
-        return None
+        return None, ""
     out: list[dict] = []
     for item in data["answers"]:
         if not isinstance(item, dict):
@@ -277,7 +315,7 @@ def expand_pool(
         raw_aliases = item.get("aliases")
         aliases = [_clean(a) for a in raw_aliases] if isinstance(raw_aliases, list) else []
         out.append({"text": text, "aliases": [a for a in aliases if a and a.lower() != text.lower()][:8]})
-    return out[: want * 2]
+    return out[: want * 2], via
 
 
 # ---------------------------------------------------------------------------

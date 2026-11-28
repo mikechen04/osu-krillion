@@ -316,11 +316,11 @@ def staff_ai_answers(request):
     provider = llm.parse_extra_provider(payload)
     if not llm.llm_configured(extra=provider):
         return JsonResponse({"error": "No AI key is set up. Add the server key, or paste another provider key below."}, status=503)
-    suggestions = llm.expand_pool(prompt, rows, extra=provider)
+    suggestions, via = llm.expand_pool_result(prompt, rows, extra=provider)
     if suggestions is None:
         return JsonResponse({"error": "The AI didn't answer. Try again in a moment, or try another provider key."}, status=502)
     merged, added = pool.merge_rows(rows, suggestions)
-    return JsonResponse({"pool": pool.rows_to_text(merged), "added": added, "total": len(merged)})
+    return JsonResponse({"pool": pool.rows_to_text(merged), "added": added, "total": len(merged), "via": via})
 
 
 @_owner_required

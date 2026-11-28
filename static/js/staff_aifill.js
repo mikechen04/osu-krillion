@@ -71,7 +71,8 @@
         }
         added += data.added;
         const note = data.used_up ? " (that's all the AI could find)" : "";
-        say(`${data.question}: now ${data.size} answers, +${data.added}${note}. ${added} added so far.`);
+        const via = data.via ? ` via ${data.via}` : "";
+        say(`${data.question}: now ${data.size} answers, +${data.added}${note}${via}. ${added} added so far.`);
         await sleep(800);
       }
       finish(`Stopped. ${added} answers added in this run.`);
