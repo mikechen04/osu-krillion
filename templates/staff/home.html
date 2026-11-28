@@ -99,6 +99,11 @@
       </select>
       <label class="staff-check"><input type="checkbox" data-fill-retry> Also retry questions the AI ran out of ideas for</label>
       {% include "partials/llm_provider.html" with llm_extra_id="fill" %}
+      <details class="staff-fill__exclude">
+        <summary>Skip questions in this run</summary>
+        <p class="staff-help">Uncheck a question to leave it alone. Skips stay in this browser for the session.</p>
+        <div class="staff-fill__skip-list" data-fill-skip-list></div>
+      </details>
       <p class="staff-fill__summary" data-fill-summary>{{ fill.below }} of {{ fill.total }} approved question{{ fill.total|pluralize }} have fewer than {{ fill.target }} answers.{% if fill.stuck %} The AI has run out of new ideas for {{ fill.stuck }} of them.{% endif %}</p>
       <div class="staff-score__buttons">
         <button class="btn btn--pink btn--sm" type="button" data-fill-start>Add answers with AI</button>

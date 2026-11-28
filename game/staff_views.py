@@ -316,9 +316,12 @@ def staff_ai_answers(request):
     provider = llm.parse_extra_provider(payload)
     if not llm.llm_configured(extra=provider):
         return JsonResponse({"error": "No AI key is set up. Add the server key, or paste another provider key below."}, status=503)
-    suggestions, via = llm.expand_pool_result(prompt, rows, extra=provider)
+    suggestions, via, err = llm.expand_pool_result(prompt, rows, extra=provider)
     if suggestions is None:
-        return JsonResponse({"error": "The AI didn't answer. Try again in a moment, or try another provider key."}, status=502)
+        return JsonResponse(
+            {"error": err or "The AI didn't answer. Try again in a moment, or try another provider key."},
+            status=502,
+        )
     merged, added = pool.merge_rows(rows, suggestions)
     return JsonResponse({"pool": pool.rows_to_text(merged), "added": added, "total": len(merged), "via": via})
 
@@ -443,7 +446,8 @@ def staff_ai_fill_step(request):
     """JSON. GET: how many approved questions are below a target. POST: one batch of AI answers for one
     approved question (the page calls this repeatedly)."""
     if request.method == "GET":
-        return JsonResponse(aifill.overview(aifill.clean_target(request.GET.get("target"))))
+        exclude = aifill.clean_exclude(request.GET.getlist("exclude") or request.GET.get("exclude"))
+        return JsonResponse(aifill.overview(aifill.clean_target(request.GET.get("target")), exclude=exclude))
     try:
         payload = json.loads(request.body.decode() or "{}")
     except (ValueError, UnicodeDecodeError):
@@ -451,7 +455,10 @@ def staff_ai_fill_step(request):
     provider = llm.parse_extra_provider(payload)
     if not llm.llm_configured(extra=provider):
         return JsonResponse({"error": "No AI key is set up. Add the server key, or paste another provider key below."}, status=503)
-    return JsonResponse(aifill.step(payload.get("target"), bool(payload.get("retry_full")), provider=provider))
+    exclude = aifill.clean_exclude(payload.get("exclude"))
+    return JsonResponse(
+        aifill.step(payload.get("target"), bool(payload.get("retry_full")), provider=provider, exclude=exclude)
+    )
 
 
 @_moderator_required
