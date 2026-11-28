@@ -91,8 +91,9 @@ def parse_example_line(line: str) -> tuple[str, int | None]:
 PROVIDER_PRESETS = {
     "gemini": {
         "label": "Google Gemini",
+        # flash-lite: free-tier friendly; reasoning_effort=none stops thinking from eating the reply
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-2.5-flash-lite",
     },
     "openai": {"label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
     "openrouter": {
@@ -184,11 +185,35 @@ def _extract_json(text: str) -> Any:
     return None
 
 
-def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int, timeout: int, max_tokens: int) -> dict | None:
-    """Ask one provider. Retries, and falls back to a plain call if JSON mode is rejected."""
+def _is_gemini(provider: dict[str, str]) -> bool:
+    host = provider.get("base_url", "")
+    model = str(provider.get("model", "")).lower()
+    return "generativelanguage.googleapis.com" in host or model.startswith("gemini")
+
+
+def _http_error_detail(resp: requests.Response) -> str:
+    """Short, key-free reason from an error body."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        text = (resp.text or "").strip().replace("\n", " ")
+        return text[:160] or f"HTTP {resp.status_code}"
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("status") or ""
+        return f"HTTP {resp.status_code}: {msg}"[:200]
+    if isinstance(err, str):
+        return f"HTTP {resp.status_code}: {err}"[:200]
+    return f"HTTP {resp.status_code}"
+
+
+def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int, timeout: int, max_tokens: int) -> tuple[dict | None, str]:
+    """Ask one provider. Returns (data, error). Retries; drops JSON mode if rejected."""
     url = provider["base_url"] + "/chat/completions"
     headers = {"Authorization": f"Bearer {provider['api_key']}", "Content-Type": "application/json"}
     model = provider["model"]
+    gemini = _is_gemini(provider)
+    last_error = ""
     for attempt in range(attempts):
         body: dict[str, Any] = {
             "model": model,
@@ -201,24 +226,42 @@ def _chat_one(provider: dict[str, str], system: str, user: str, *, attempts: int
         }
         if "gpt-oss" in str(model):
             body["reasoning_effort"] = "low"  # less hidden "thinking", so replies are faster and use less quota
+        elif gemini:
+            # 2.5 models default to thinking; that can spend the whole max_tokens budget and return empty content.
+            body["reasoning_effort"] = "none"
         if attempt == 0:  # JSON mode first; some models reject it intermittently, so later tries go without
             body["response_format"] = {"type": "json_object"}
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 429:
+                last_error = f"{provider_label(provider)} rate limited (HTTP 429)"
                 log.warning("LLM rate limited (HTTP 429) at %s", provider["base_url"])
                 time.sleep(1 + attempt)  # short pause; another provider may still be free
                 continue
+            if resp.status_code in (401, 403):
+                last_error = f"{provider_label(provider)} {_http_error_detail(resp)}"
+                log.warning("LLM auth failed with HTTP %s at %s", resp.status_code, provider["base_url"])
+                return None, last_error  # bad key — don't burn retries
             if resp.status_code >= 400:
+                last_error = f"{provider_label(provider)} {_http_error_detail(resp)}"
                 log.warning("LLM call failed with HTTP %s at %s", resp.status_code, provider["base_url"])
                 continue
-            data = _extract_json(resp.json()["choices"][0]["message"]["content"])
-        except (requests.RequestException, KeyError, IndexError, ValueError, TypeError):
+            message = resp.json()["choices"][0]["message"]
+            content = message.get("content") if isinstance(message, dict) else None
+            if not content:
+                last_error = f"{provider_label(provider)} returned an empty reply"
+                log.warning("LLM empty content at %s", provider["base_url"])
+                continue
+            data = _extract_json(content)
+            if not isinstance(data, dict):
+                last_error = f"{provider_label(provider)} reply wasn't usable JSON"
+                continue
+            return data, ""
+        except (requests.RequestException, KeyError, IndexError, ValueError, TypeError) as exc:
+            last_error = f"{provider_label(provider)} error: {exc.__class__.__name__}"
             log.warning("LLM call errored at %s", provider["base_url"], exc_info=True)
             continue
-        if isinstance(data, dict):
-            return data
-    return None
+    return None, last_error or f"{provider_label(provider)} gave no usable reply"
 
 
 def _chat_with_via(
@@ -229,17 +272,20 @@ def _chat_with_via(
     timeout: int = 45,
     max_tokens: int = 4000,
     extra: dict[str, str] | None = None,
-) -> tuple[dict | None, str]:
+) -> tuple[dict | None, str, str]:
     """Ask for a JSON object. Tries each configured provider in turn (UI key first, then server).
-    Returns (data, host_label) so staff can see which key answered."""
+    Returns (data, host_label, error)."""
     chain = providers(extra=extra)
     if not chain:
-        return None, ""
+        return None, "", "No AI key configured"
+    errors: list[str] = []
     for provider in chain:
-        data = _chat_one(provider, system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens)
+        data, err = _chat_one(provider, system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens)
         if data is not None:
-            return data, provider_label(provider)
-    return None, ""
+            return data, provider_label(provider), ""
+        if err:
+            errors.append(err)
+    return None, "", " · ".join(errors)[:300]
 
 
 def _chat_json(
@@ -251,7 +297,7 @@ def _chat_json(
     max_tokens: int = 4000,
     extra: dict[str, str] | None = None,
 ) -> dict | None:
-    data, _via = _chat_with_via(
+    data, _via, _err = _chat_with_via(
         system, user, attempts=attempts, timeout=timeout, max_tokens=max_tokens, extra=extra
     )
     return data
@@ -284,7 +330,7 @@ def expand_pool(
 ) -> list[dict] | None:
     """Suggest extra answers. `existing` is [{"text", "aliases": [...]}]. Returns only NEW entries
     (plus extra aliases for existing ones under the same text), or None if the model is unavailable."""
-    rows, _via = expand_pool_result(prompt, existing, want=want, extra=extra)
+    rows, _via, _err = expand_pool_result(prompt, existing, want=want, extra=extra)
     return rows
 
 
@@ -294,17 +340,19 @@ def expand_pool_result(
     want: int = 20,
     *,
     extra: dict[str, str] | None = None,
-) -> tuple[list[dict] | None, str]:
-    """Like expand_pool, plus a short host label for which provider answered (empty on failure)."""
+) -> tuple[list[dict] | None, str, str]:
+    """Like expand_pool, plus host label and a short error when nothing usable came back."""
     have = ", ".join(row["text"] for row in existing) or "(none yet)"
-    data, via = _chat_with_via(
+    # Gemini thinking (when not disabled) can eat a small budget; give pool fills a bit more room.
+    tokens = 4000 if (extra and _is_gemini(extra)) else 2800
+    data, via, err = _chat_with_via(
         POOL_SYSTEM,
         f"Question: {prompt}\nAlready accepted: {have}\nGive up to {want} more answers.",
-        max_tokens=2800,
+        max_tokens=tokens,
         extra=extra,
     )
     if not data or not isinstance(data.get("answers"), list):
-        return None, ""
+        return None, "", err or "The AI returned no answers list"
     out: list[dict] = []
     for item in data["answers"]:
         if not isinstance(item, dict):
@@ -315,7 +363,7 @@ def expand_pool_result(
         raw_aliases = item.get("aliases")
         aliases = [_clean(a) for a in raw_aliases] if isinstance(raw_aliases, list) else []
         out.append({"text": text, "aliases": [a for a in aliases if a and a.lower() != text.lower()][:8]})
-    return out[: want * 2], via
+    return out[: want * 2], via, ""
 
 
 # ---------------------------------------------------------------------------

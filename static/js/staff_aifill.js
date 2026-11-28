@@ -8,17 +8,67 @@
   const start = box.querySelector("[data-fill-start]");
   const stop = box.querySelector("[data-fill-stop]");
   const status = box.querySelector("[data-fill-status]");
+  const skipList = box.querySelector("[data-fill-skip-list]");
+  const SKIP_STORE = "krillion.aifill.skip";
   let running = false;
+  let questions = [];
 
   const describe = (d) => {
-    const q = (n) => `${n} approved question${n === 1 ? "" : "s"}`;
     let text = `${d.below} of ${d.total} approved questions have fewer than ${d.target} answers.`;
     if (d.below === 1) text = `1 of ${d.total} approved questions has fewer than ${d.target} answers.`;
+    if (d.excluded) text += ` Skipping ${d.excluded}.`;
     if (d.stuck) text += ` The AI has run out of new ideas for ${d.stuck} of them.`;
     return text;
   };
   const say = (text) => { status.textContent = text; status.hidden = !text; };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function readSkip() {
+    try {
+      const raw = JSON.parse(sessionStorage.getItem(SKIP_STORE) || "[]");
+      return new Set((Array.isArray(raw) ? raw : []).map(Number).filter((n) => Number.isFinite(n)));
+    } catch (e) {
+      return new Set();
+    }
+  }
+
+  function writeSkip(ids) {
+    try {
+      sessionStorage.setItem(SKIP_STORE, JSON.stringify([...ids]));
+    } catch (e) { /* ignore */ }
+  }
+
+  function excludedIds() {
+    if (!skipList) return [];
+    return [...skipList.querySelectorAll("input[data-fill-skip]:not(:checked)")].map((el) => Number(el.value));
+  }
+
+  function renderSkipList(rows) {
+    if (!skipList) return;
+    questions = Array.isArray(rows) ? rows : [];
+    const skipped = readSkip();
+    if (!questions.length) {
+      skipList.innerHTML = `<p class="staff-help">Nothing below the target right now.</p>`;
+      return;
+    }
+    skipList.replaceChildren(
+      ...questions.map((q) => {
+        const label = document.createElement("label");
+        label.className = "staff-check staff-fill__skip-item";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = String(q.id);
+        input.dataset.fillSkip = "";
+        input.checked = !skipped.has(q.id); // checked = include in this run
+        const text = document.createElement("span");
+        text.textContent = `${q.prompt} (${q.size}${q.stuck ? ", stuck" : ""})`;
+        label.append(input, text);
+        input.addEventListener("change", () => writeSkip(excludedIds()));
+        return label;
+      })
+    );
+    writeSkip(excludedIds());
+  }
 
   function extraProvider() {
     return typeof window.llmExtraPayload === "function" ? window.llmExtraPayload(box) : {};
@@ -29,7 +79,12 @@
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-CSRFToken": box.dataset.token },
-      body: JSON.stringify({ target: Number(target.value), retry_full: retry.checked, ...extraProvider() }),
+      body: JSON.stringify({
+        target: Number(target.value),
+        retry_full: retry.checked,
+        exclude: excludedIds(),
+        ...extraProvider(),
+      }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Something went wrong.");
@@ -41,6 +96,7 @@
     start.disabled = false;
     target.disabled = false;
     retry.disabled = false;
+    if (skipList) skipList.querySelectorAll("input").forEach((el) => { el.disabled = false; });
     stop.hidden = true;
     say(text);
   }
@@ -50,6 +106,7 @@
     start.disabled = true;
     target.disabled = true;
     retry.disabled = true;
+    if (skipList) skipList.querySelectorAll("input").forEach((el) => { el.disabled = true; });
     stop.hidden = false;
     let added = 0;
     try {
@@ -57,14 +114,16 @@
         say("Asking the AI… this takes a few seconds a batch.");
         const data = await batch();
         summary.textContent = describe(data);
+        if (data.questions) renderSkipList(data.questions);
         if (data.state === "done") {
           return finish(data.stuck
             ? `Finished: ${added} answers added in this run. The AI couldn't find more for ${data.stuck} question${data.stuck === 1 ? "" : "s"}, so those stay below ${data.target}.`
             : `All done. ${added} answers added in this run.`);
         }
         if (data.state === "retry") {
+          const why = data.error ? ` (${data.error})` : "";
           for (let left = data.wait; left > 0 && running; left--) {
-            say(`The AI is busy. Trying again in ${left}s…`);
+            say(`The AI didn't answer${why}. Trying again in ${left}s…`);
             await sleep(1000);
           }
           continue;
@@ -84,10 +143,26 @@
   start.addEventListener("click", () => { if (!running) run(); });
   stop.addEventListener("click", () => { running = false; stop.disabled = true; say("Stopping after this batch…"); setTimeout(() => { stop.disabled = false; }, 3000); });
   target.addEventListener("change", async () => {
-    // Refresh the "how many are below target" line for the new number without asking the AI anything.
     try {
-      const res = await fetch(box.dataset.url + "?target=" + target.value, { credentials: "same-origin" });
-      if (res.ok) summary.textContent = describe(await res.json());
+      const params = new URLSearchParams({ target: target.value });
+      for (const id of excludedIds()) params.append("exclude", String(id));
+      const res = await fetch(box.dataset.url + "?" + params.toString(), { credentials: "same-origin" });
+      if (res.ok) {
+        const data = await res.json();
+        summary.textContent = describe(data);
+        if (data.questions) renderSkipList(data.questions);
+      }
     } catch (e) { /* the line just stays as it was */ }
   });
+
+  // Seed the skip list from the overview already rendered for this target.
+  (async () => {
+    try {
+      const res = await fetch(box.dataset.url + "?target=" + target.value, { credentials: "same-origin" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.questions) renderSkipList(data.questions);
+      }
+    } catch (e) { /* empty list until first batch */ }
+  })();
 })();

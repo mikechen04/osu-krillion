@@ -28,25 +28,63 @@ def _approved_and_unplayed():
     )
 
 
-def _below(target: int):
-    return _approved_and_unplayed().annotate(n=Count("answers")).filter(n__lt=min(target, MAX_POOL))
+def clean_exclude(value) -> set[int]:
+    """Accept a list/tuple of ids (or a single id) from JSON. Invalid entries are ignored."""
+    if value is None:
+        return set()
+    if isinstance(value, (int, str)):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    out: set[int] = set()
+    for item in value:
+        try:
+            out.add(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
-def _todo(target: int, retry_full: bool = False):
-    qs = _below(target)
+def _below(target: int, exclude: set[int] | None = None):
+    qs = _approved_and_unplayed().annotate(n=Count("answers")).filter(n__lt=min(target, MAX_POOL))
+    if exclude:
+        qs = qs.exclude(pk__in=exclude)
+    return qs
+
+
+def _todo(target: int, retry_full: bool = False, exclude: set[int] | None = None):
+    qs = _below(target, exclude)
     if not retry_full:
         qs = qs.filter(ai_stalls__lt=STALL_LIMIT)
     return qs
 
 
-def overview(target: int, retry_full: bool = False) -> dict:
-    below = _below(target)
+def _question_rows(qs, limit: int = 80) -> list[dict]:
+    rows = []
+    for q in qs.order_by("n", "id")[:limit]:
+        rows.append(
+            {
+                "id": q.pk,
+                "prompt": q.prompt,
+                "size": q.n,
+                "stuck": q.ai_stalls >= STALL_LIMIT,
+            }
+        )
+    return rows
+
+
+def overview(target: int, retry_full: bool = False, exclude: set[int] | None = None) -> dict:
+    exclude = exclude or set()
+    below = _below(target, exclude)
+    all_below = _below(target)  # full list for the exclude picker (ignores current excludes)
     return {
         "total": _approved_and_unplayed().count(),
-        "below": below.count(),  # questions with fewer than `target` answers
+        "below": below.count(),  # questions with fewer than `target` answers (after excludes)
         "stuck": below.filter(ai_stalls__gte=STALL_LIMIT).count(),  # of those, ones the AI has run dry on
-        "todo": _todo(target, retry_full).count(),
+        "todo": _todo(target, retry_full, exclude).count(),
         "target": target,
+        "excluded": len(exclude),
+        "questions": _question_rows(all_below),
     }
 
 
@@ -58,21 +96,36 @@ def clean_target(value) -> int:
     return value if value in TARGETS else DEFAULT_TARGET
 
 
-def step(target: int, retry_full: bool = False, *, provider: dict | None = None) -> dict:
+def step(
+    target: int,
+    retry_full: bool = False,
+    *,
+    provider: dict | None = None,
+    exclude: set[int] | None = None,
+) -> dict:
     """One batch for one question. -> {"state": "working" | "retry" | "done", ...progress}"""
     target = clean_target(target)
-    question = _todo(target, retry_full).order_by("n", "id").first()
+    exclude = exclude or set()
+    question = _todo(target, retry_full, exclude).order_by("n", "id").first()
     if question is None:
-        return {"state": "done", **overview(target, retry_full)}
+        return {"state": "done", **overview(target, retry_full, exclude)}
 
     rows, _ = pool.parse_pool(pool.pool_text(question))
     size = len(rows)
     want = min(BATCH, max(5, min(target, MAX_POOL) - size))
     shown = rows if size <= SHOWN else random.sample(rows, SHOWN)
-    suggestions, via = llm.expand_pool_result(question.prompt, shown, want=want, extra=provider)
+    suggestions, via, err = llm.expand_pool_result(question.prompt, shown, want=want, extra=provider)
     if suggestions is None:
-        # No answer from the model (busy, or out of quota for this minute). The page waits and tries again.
-        return {"state": "retry", "wait": 25, "question": question.prompt, "size": size, **overview(target, retry_full)}
+        # No answer from the model. Surface the real reason; page waits briefly then tries again.
+        wait = 8 if err and "429" not in err else 25
+        return {
+            "state": "retry",
+            "wait": wait,
+            "question": question.prompt,
+            "size": size,
+            "error": err or "The AI didn't answer",
+            **overview(target, retry_full, exclude),
+        }
 
     merged, added = pool.merge_rows(rows, suggestions)
     if added:
@@ -89,5 +142,5 @@ def step(target: int, retry_full: bool = False, *, provider: dict | None = None)
         "added": added,
         "used_up": used_up,
         "via": via,
-        **overview(target, retry_full),
+        **overview(target, retry_full, exclude),
     }

@@ -215,7 +215,7 @@ class StaffTests(TestCase):
 
     def test_ai_expand_merges_without_losing_or_duplicating_answers(self):
         extra = [{"text": "Flashlight", "aliases": ["FL"]}, {"text": "hidden", "aliases": ["hd mod"]}, {"text": "Mirror", "aliases": []}]
-        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.expand_pool_result", return_value=(extra, "test.host")):
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.expand_pool_result", return_value=(extra, "test.host", "")):
             res = self.client.post(
                 "/staff/ai-answers/",
                 data=json.dumps({"prompt": "Name a mod you can turn on", "pool": "Hidden | HD\nMirror"}),
@@ -233,7 +233,7 @@ class StaffTests(TestCase):
         body = json.dumps({"prompt": "Name a mod you can turn on", "pool": "Hidden"})
         with mock.patch("game.llm.llm_configured", return_value=False):
             self.assertEqual(self.client.post("/staff/ai-answers/", data=body, content_type="application/json").status_code, 503)
-        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.expand_pool_result", return_value=(None, "")):
+        with mock.patch("game.llm.llm_configured", return_value=True), mock.patch("game.llm.expand_pool_result", return_value=(None, "", "")):
             self.assertEqual(self.client.post("/staff/ai-answers/", data=body, content_type="application/json").status_code, 502)
         self.assertEqual(self.client.post("/staff/ai-answers/", data="nope", content_type="application/json").status_code, 400)
         self.assertEqual(self.client.post("/staff/ai-answers/", data=json.dumps({"prompt": "hi"}), content_type="application/json").status_code, 400)
@@ -418,9 +418,10 @@ class LlmHelperTests(TestCase):
         good.json.return_value = {"choices": [{"message": {"content": '{"answers": []}'}}]}
         extra = {"api_key": "extra-key", "base_url": "https://b.example/v1", "model": "b-model"}
         with mock.patch("game.llm.requests.post", side_effect=[good]) as post:
-            data, via = llm._chat_with_via("s", "u", attempts=1, extra=extra)
+            data, via, err = llm._chat_with_via("s", "u", attempts=1, extra=extra)
         self.assertEqual(data, {"answers": []})
         self.assertEqual(via, "b.example")
+        self.assertEqual(err, "")
         self.assertIn("b.example", post.call_args.kwargs.get("url") or post.call_args.args[0])
         self.assertEqual(llm.providers(extra=extra)[0]["api_key"], "extra-key")
 
@@ -445,7 +446,7 @@ class LlmHelperTests(TestCase):
         self.assertEqual(parsed["model"], "gpt-4o-mini")
         gemini = llm.parse_extra_provider({"provider": "gemini", "api_key": "AIza"})
         self.assertEqual(gemini["base_url"], "https://generativelanguage.googleapis.com/v1beta/openai")
-        self.assertEqual(gemini["model"], "gemini-2.5-flash")
+        self.assertEqual(gemini["model"], "gemini-2.5-flash-lite")
         custom = llm.parse_extra_provider(
             {"provider": "custom", "api_key": "k", "base_url": "https://x.test/v1/", "model": "m"}
         )
@@ -495,7 +496,7 @@ class AiFillTests(TestCase):
 
     def test_a_batch_adds_new_answers_and_never_removes(self):
         extra = [{"text": f"new {i}", "aliases": []} for i in range(20)] + [{"text": "seed 0", "aliases": ["zero"]}]
-        with mock.patch("game.llm.expand_pool_result", return_value=(extra, "test.host")):
+        with mock.patch("game.llm.expand_pool_result", return_value=(extra, "test.host", "")):
             data = self.step(target=100).json()
         self.assertEqual(data["state"], "working")
         self.assertEqual(data["added"], 20)
@@ -504,13 +505,13 @@ class AiFillTests(TestCase):
         self.assertEqual(Question.objects.get(pk=self.q.pk).ai_stalls, 0)
 
     def test_new_answers_are_matchable(self):
-        with mock.patch("game.llm.expand_pool_result", return_value=([{"text": "Cookiezi Fan", "aliases": []}], "test.host")):
+        with mock.patch("game.llm.expand_pool_result", return_value=([{"text": "Cookiezi Fan", "aliases": []}], "test.host", "")):
             self.step(target=100)
         self.assertIn("cookiezifan", self.q.answers.get(text="Cookiezi Fan").match_keys)
 
     def test_a_dry_topic_is_skipped_only_after_three_weak_batches_in_a_row(self):
         weak = [{"text": "one more", "aliases": []}]
-        with mock.patch("game.llm.expand_pool_result", return_value=(weak, "test.host")):
+        with mock.patch("game.llm.expand_pool_result", return_value=(weak, "test.host", "")):
             first = self.step(target=100).json()
             self.assertFalse(first["used_up"])  # one weak batch is not enough to give up
             self.assertEqual(self.aifill.overview(100)["todo"], 1)
@@ -523,19 +524,19 @@ class AiFillTests(TestCase):
         with mock.patch("game.llm.expand_pool_result") as ask:
             self.assertEqual(self.step(target=100).json()["state"], "done")
             ask.assert_not_called()
-        with mock.patch("game.llm.expand_pool_result", return_value=([], "test.host")) as ask:
+        with mock.patch("game.llm.expand_pool_result", return_value=([], "test.host", "")) as ask:
             self.step(target=100, retry_full=True)
             ask.assert_called_once()
 
     def test_a_good_batch_resets_the_stall_count(self):
         Question.objects.filter(pk=self.q.pk).update(ai_stalls=2)
         good = [{"text": f"good {i}", "aliases": []} for i in range(10)]
-        with mock.patch("game.llm.expand_pool_result", return_value=(good, "test.host")):
+        with mock.patch("game.llm.expand_pool_result", return_value=(good, "test.host", "")):
             self.step(target=100)
         self.assertEqual(Question.objects.get(pk=self.q.pk).ai_stalls, 0)
 
     def test_no_answer_from_the_ai_asks_the_page_to_wait(self):
-        with mock.patch("game.llm.expand_pool_result", return_value=(None, "")):
+        with mock.patch("game.llm.expand_pool_result", return_value=(None, "", "")):
             data = self.step(target=100).json()
         self.assertEqual(data["state"], "retry")
         self.assertEqual(self.q.answers.count(), 3)
@@ -584,7 +585,7 @@ class AiFillTests(TestCase):
     @override_settings(LLM_API_KEY="")
     def test_extra_provider_key_alone_can_run_a_batch(self):
         extra = [{"text": "only from extra", "aliases": []}]
-        with mock.patch("game.llm.expand_pool_result", return_value=(extra, "api.openai.com")) as ask:
+        with mock.patch("game.llm.expand_pool_result", return_value=(extra, "api.openai.com", "")) as ask:
             data = self.step(
                 target=100,
                 provider="openai",
@@ -596,6 +597,41 @@ class AiFillTests(TestCase):
         self.assertEqual(data["added"], 1)
         self.assertEqual(data["via"], "api.openai.com")
         self.assertEqual(ask.call_args.kwargs["extra"]["api_key"], "sk-from-ui")
+
+    def test_exclude_skips_listed_questions(self):
+        other = Question.objects.create(prompt="Name a skin", status=Question.Status.APPROVED)
+        AcceptedAnswer.objects.create(question=other, text="default")
+        with mock.patch("game.llm.expand_pool_result", return_value=([{"text": "new one", "aliases": []}], "test.host", "")) as ask:
+            data = self.step(target=100, exclude=[self.q.pk]).json()
+        self.assertEqual(data["state"], "working")
+        self.assertEqual(data["question"], "Name a skin")
+        self.assertEqual(data["excluded"], 1)
+        self.assertEqual(ask.call_args.kwargs["extra"], None)
+        # Excluding everything finishes immediately.
+        with mock.patch("game.llm.expand_pool_result") as ask_all:
+            done = self.step(target=100, exclude=[self.q.pk, other.pk]).json()
+        self.assertEqual(done["state"], "done")
+        ask_all.assert_not_called()
+
+    def test_get_lists_questions_for_the_exclude_picker(self):
+        data = self.client.get("/staff/ai-fill/?target=300").json()
+        self.assertEqual((data["total"], data["below"], data["todo"], data["target"]), (1, 1, 1, 300))
+        self.assertEqual(data["questions"][0]["id"], self.q.pk)
+        self.assertIn("prompt", data["questions"][0])
+
+    @override_settings(LLM_API_KEY="k")
+    def test_gemini_calls_disable_thinking(self):
+        good = mock.Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '{"answers": []}'}}]}
+        extra = {
+            "api_key": "AIza",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "model": "gemini-2.5-flash-lite",
+        }
+        with mock.patch("game.llm.requests.post", return_value=good) as post:
+            data, via, err = llm._chat_with_via("s", "u", attempts=1, extra=extra)
+        self.assertEqual((data, via, err), ({"answers": []}, "generativelanguage.googleapis.com", ""))
+        self.assertEqual(post.call_args.kwargs["json"]["reasoning_effort"], "none")
 
     def test_get_gives_the_count_for_a_target(self):
         data = self.client.get("/staff/ai-fill/?target=300").json()
