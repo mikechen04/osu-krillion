@@ -194,10 +194,12 @@
         render();
       } catch (err) {
         if (err.status === 409) return reload(cur.question_id); // already answered/not started: trust the server
-        if (err.code === "no_match" && (deadline - performance.now()) > 0) {
-          // Not in the pool: the question stays open. The server tells us how much time it had left when it
-          // got the answer, so the time spent checking isn't taken off the player's clock.
-          if (typeof err.secondsLeft === "number") deadline = performance.now() + err.secondsLeft * 1000;
+        if (err.code === "no_match") {
+          // Not in the pool: the question stays open. Resume from the frozen display time so the number
+          // keeps ticking from where it paused (no jump to a different value after the check).
+          const resume = frozenLeft !== null ? frozenLeft : Math.max(0, (deadline - performance.now()) / 1000);
+          if (resume <= 0) return reload(cur.question_id).catch(() => {});
+          deadline = performance.now() + resume * 1000;
           frozenLeft = null;
           submit.textContent = "Lock it in";
           sending = false;
@@ -209,6 +211,7 @@
           return;
         }
         if ((deadline - performance.now()) <= 0) return reload(cur.question_id).catch(() => {});
+        if (frozenLeft !== null) deadline = performance.now() + frozenLeft * 1000;
         frozenLeft = null;
         submit.textContent = "Lock it in";
         sending = false;

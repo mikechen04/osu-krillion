@@ -172,6 +172,7 @@ def staff_home(request):
             {
                 "q": question,
                 "state": _state_label(question),
+                "live": question.status == Question.Status.APPROVED and question.date == clock.today(),
                 "preview": [a.text for a in answers[:10]],
                 "more": max(0, len(answers) - 10),
                 "size": len(answers),
@@ -239,7 +240,11 @@ def staff_question_new(request):
                 return redirect("staff_home")
             messages.success(request, "Saved. It's waiting in Review.")
             return redirect("staff_home")
-    return render(request, "staff/question_edit.html", _context(request, tab="add", form=form, question=None))
+    return render(
+        request,
+        "staff/question_edit.html",
+        _context(request, tab="add", form=form, question=None, llm_ready=llm.llm_configured()),
+    )
 
 
 @_moderator_required
@@ -291,6 +296,7 @@ def staff_question_edit(request, pk: int):
             played=played,
             player_answers=player_answers,
             added_by_players=added_by_players,
+            llm_ready=llm.llm_configured(),
         ),
     )
 
@@ -307,12 +313,13 @@ def staff_ai_answers(request):
     if len(prompt) < 8:
         return JsonResponse({"error": "Write the question first."}, status=400)
     rows, _ = pool.parse_pool(str(payload.get("pool") or ""))
-    if not llm.llm_configured():
-        return JsonResponse({"error": "No AI key is set up on the server."}, status=503)
-    extra = llm.expand_pool(prompt, rows)
-    if extra is None:
-        return JsonResponse({"error": "The AI didn't answer. Try again in a moment."}, status=502)
-    merged, added = pool.merge_rows(rows, extra)
+    provider = llm.parse_extra_provider(payload)
+    if not llm.llm_configured(extra=provider):
+        return JsonResponse({"error": "No AI key is set up. Add the server key, or paste another provider key below."}, status=503)
+    suggestions = llm.expand_pool(prompt, rows, extra=provider)
+    if suggestions is None:
+        return JsonResponse({"error": "The AI didn't answer. Try again in a moment, or try another provider key."}, status=502)
+    merged, added = pool.merge_rows(rows, suggestions)
     return JsonResponse({"pool": pool.rows_to_text(merged), "added": added, "total": len(merged)})
 
 
@@ -441,9 +448,10 @@ def staff_ai_fill_step(request):
         payload = json.loads(request.body.decode() or "{}")
     except (ValueError, UnicodeDecodeError):
         return JsonResponse({"error": "That request wasn't valid."}, status=400)
-    if not llm.llm_configured():
-        return JsonResponse({"error": "No AI key is set up on the server."}, status=503)
-    return JsonResponse(aifill.step(payload.get("target"), bool(payload.get("retry_full"))))
+    provider = llm.parse_extra_provider(payload)
+    if not llm.llm_configured(extra=provider):
+        return JsonResponse({"error": "No AI key is set up. Add the server key, or paste another provider key below."}, status=503)
+    return JsonResponse(aifill.step(payload.get("target"), bool(payload.get("retry_full")), provider=provider))
 
 
 @_moderator_required

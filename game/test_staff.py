@@ -126,6 +126,20 @@ class StaffTests(TestCase):
         live.refresh_from_db()
         self.assertEqual(live.status, "approved")
 
+    def test_live_today_questions_are_highlighted_in_approved(self):
+        make_set()
+        queued = question("Waiting in the queue forever", status=Question.Status.APPROVED)
+        with at(T0):
+            html = self.client.get("/staff/?show=approved").content.decode()
+        live = Question.objects.get(date=DAY, position=1)
+        self.assertIn("suggest-item--live", html)
+        self.assertIn("Live today", html)
+        self.assertIn(live.prompt, html)
+        # Queued (no date) still listed, but without the live highlight on that card alone is hard to assert;
+        # at least the queued prompt is present and live badge count matches today's set size.
+        self.assertIn(queued.prompt, html)
+        self.assertEqual(html.count("Live today"), Question.objects.filter(date=DAY).count())
+
     def test_add_question_saves_for_review(self):
         res = self.client.post(
             "/staff/questions/new/",
@@ -398,6 +412,35 @@ class LlmHelperTests(TestCase):
             out = llm.suggest_tiers("q", [("Hidden", 5), ("Mirror", 1), ("Taiko", 2)], {})
         self.assertEqual(out, {"Hidden": 2})
 
+    @override_settings(LLM_API_KEY="primary-key", LLM_BASE_URL="https://a.example/v1", LLM_MODEL="a-model")
+    def test_falls_through_to_extra_provider_when_primary_fails(self):
+        bad = mock.Mock(status_code=429)
+        good = mock.Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '{"answers": []}'}}]}
+        extra = {"api_key": "extra-key", "base_url": "https://b.example/v1", "model": "b-model"}
+        with mock.patch("game.llm.time.sleep"), mock.patch("game.llm.requests.post", side_effect=[bad, bad, bad, good]) as post:
+            data = llm._chat_json("s", "u", attempts=3, extra=extra)
+        self.assertEqual(data, {"answers": []})
+        urls = [c.kwargs.get("url") or c.args[0] for c in post.call_args_list]
+        self.assertTrue(any("a.example" in u for u in urls))
+        self.assertTrue(any("b.example" in u for u in urls))
+
+    def test_parse_extra_provider_accepts_presets_and_custom(self):
+        self.assertIsNone(llm.parse_extra_provider({}))
+        parsed = llm.parse_extra_provider({"provider": "openai", "api_key": " sk-x "})
+        self.assertEqual(parsed["api_key"], "sk-x")
+        self.assertEqual(parsed["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(parsed["model"], "gpt-4o-mini")
+        custom = llm.parse_extra_provider(
+            {"provider": "custom", "api_key": "k", "base_url": "https://x.test/v1/", "model": "m"}
+        )
+        self.assertEqual(custom, {"api_key": "k", "base_url": "https://x.test/v1", "model": "m"})
+
+    @override_settings(LLM_API_KEY="", LLM_FALLBACK_API_KEY="fb")
+    def test_env_fallback_counts_as_configured(self):
+        self.assertTrue(llm.llm_configured())
+        self.assertEqual(llm.providers()[0]["api_key"], "fb")
+
 
 class QuestionBankTests(TestCase):
     def test_bank_questions_all_have_big_pools(self):
@@ -512,7 +555,9 @@ class AiFillTests(TestCase):
         self.assertNotEqual(Client().post("/staff/ai-fill/", "{}", content_type="application/json").status_code, 200)
 
     def test_button_is_on_the_staff_page(self):
-        self.assertIn("Add answers with AI", self.client.get("/staff/?show=approved").content.decode())
+        html = self.client.get("/staff/?show=approved").content.decode()
+        self.assertIn("Add answers with AI", html)
+        self.assertIn("Use another AI provider too", html)
         self.assertNotIn("Add answers with AI", self.client.get("/staff/").content.decode())
         self.assertNotIn("Add answers with AI", self.client.get("/staff/admin/").content.decode())
         mod = make_user(62)
@@ -520,6 +565,21 @@ class AiFillTests(TestCase):
         c = Client()
         c.force_login(mod)
         self.assertNotIn("Add answers with AI", c.get("/staff/?show=approved").content.decode())
+
+    @override_settings(LLM_API_KEY="")
+    def test_extra_provider_key_alone_can_run_a_batch(self):
+        extra = [{"text": "only from extra", "aliases": []}]
+        with mock.patch("game.llm.expand_pool", return_value=extra) as ask:
+            data = self.step(
+                target=100,
+                provider="openai",
+                api_key="sk-from-ui",
+                base_url="https://api.openai.com/v1",
+                model="gpt-4o-mini",
+            ).json()
+        self.assertEqual(data["state"], "working")
+        self.assertEqual(data["added"], 1)
+        self.assertEqual(ask.call_args.kwargs["extra"]["api_key"], "sk-from-ui")
 
     def test_get_gives_the_count_for_a_target(self):
         data = self.client.get("/staff/ai-fill/?target=300").json()

@@ -1,0 +1,21 @@
+{# Optional second OpenAI-compatible key. Works alongside the server primary (often Groq). #}
+<details class="llm-extra" data-llm-extra>
+  <summary>Use another AI provider too</summary>
+  <p class="staff-help">The server already has a primary key{% if llm_ready %} (on){% else %} (none set){% endif %}. Paste a second one here so they can share the work when one is slow or rate-limited. It stays in this browser only and is sent with each AI request — never saved on the server.</p>
+  <div class="llm-extra__fields">
+    <label for="llm-provider-{{ llm_extra_id|default:'main' }}">Provider</label>
+    <select id="llm-provider-{{ llm_extra_id|default:'main' }}" data-llm-provider>
+      <option value="openai">OpenAI</option>
+      <option value="openrouter">OpenRouter</option>
+      <option value="together">Together</option>
+      <option value="groq">Groq</option>
+      <option value="custom">Custom (OpenAI-compatible)</option>
+    </select>
+    <label for="llm-key-{{ llm_extra_id|default:'main' }}">API key</label>
+    <input id="llm-key-{{ llm_extra_id|default:'main' }}" type="password" autocomplete="off" spellcheck="false" placeholder="sk-… or gsk_…" data-llm-key>
+    <label for="llm-base-{{ llm_extra_id|default:'main' }}">Base URL</label>
+    <input id="llm-base-{{ llm_extra_id|default:'main' }}" type="url" autocomplete="off" spellcheck="false" data-llm-base>
+    <label for="llm-model-{{ llm_extra_id|default:'main' }}">Model</label>
+    <input id="llm-model-{{ llm_extra_id|default:'main' }}" type="text" autocomplete="off" spellcheck="false" data-llm-model>
+  </div>
+</details>

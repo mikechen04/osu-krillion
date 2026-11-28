@@ -205,9 +205,14 @@ except ValueError:
     GAME_EPOCH = date(2026, 11, 7)
 
 # Optional LLM for staff alias + rarity suggestions (OpenAI-compatible API).
+# Primary key (often Groq). Staff can also paste a second provider key in the UI so both work together.
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-20b")
+# Optional always-on second provider (env). UI-supplied keys are preferred when present.
+LLM_FALLBACK_API_KEY = os.environ.get("LLM_FALLBACK_API_KEY", "")
+LLM_FALLBACK_BASE_URL = os.environ.get("LLM_FALLBACK_BASE_URL", "https://api.openai.com/v1")
+LLM_FALLBACK_MODEL = os.environ.get("LLM_FALLBACK_MODEL", "gpt-4o-mini")
 
 # --- Site text / legal placeholders ------------------------------------------
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "")

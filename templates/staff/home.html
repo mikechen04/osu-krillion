@@ -44,9 +44,9 @@
     {% if cards %}
     <ul class="suggest-queue review-list">
       {% for c in cards %}
-      <li class="suggest-item">
+      <li class="suggest-item{% if c.live %} suggest-item--live{% endif %}">
         <div class="suggest-item__body">
-          <p class="suggest-item__prompt"><a href="{% url 'staff_question_edit' pk=c.q.pk %}">{{ c.q.prompt }}</a></p>
+          <p class="suggest-item__prompt"><a href="{% url 'staff_question_edit' pk=c.q.pk %}">{{ c.q.prompt }}</a>{% if c.live %} <span class="live-badge">Live today</span>{% endif %}</p>
           <p class="suggest-item__meta">
             {% if c.q.source == "player" %}suggested by {{ c.q.submitted_by.display_name|default:"a player" }}{% elif c.q.source == "generated" %}starter question{% elif c.q.submitted_by %}added by {{ c.q.submitted_by.display_name }}{% else %}staff{% endif %}
             · {{ c.size }} answer{{ c.size|pluralize }} · {{ c.state }}{% if c.q.player_answers %} · <a href="{% url 'staff_question_edit' pk=c.q.pk %}">{{ c.q.player_answers }} player suggestion{{ c.q.player_answers|pluralize }}</a>{% endif %}
@@ -98,16 +98,22 @@
         {% for n in fill_targets %}<option value="{{ n }}"{% if n == fill.target %} selected{% endif %}>{{ n }} answers each</option>{% endfor %}
       </select>
       <label class="staff-check"><input type="checkbox" data-fill-retry> Also retry questions the AI ran out of ideas for</label>
+      {% include "partials/llm_provider.html" with llm_extra_id="fill" %}
       <p class="staff-fill__summary" data-fill-summary>{{ fill.below }} of {{ fill.total }} approved question{{ fill.total|pluralize }} have fewer than {{ fill.target }} answers.{% if fill.stuck %} The AI has run out of new ideas for {{ fill.stuck }} of them.{% endif %}</p>
       <div class="staff-score__buttons">
-        <button class="btn btn--pink btn--sm" type="button" data-fill-start{% if not llm_ready %} disabled{% endif %}>Add answers with AI</button>
+        <button class="btn btn--pink btn--sm" type="button" data-fill-start>Add answers with AI</button>
         <button class="btn btn--ghost btn--sm" type="button" data-fill-stop hidden>Stop</button>
       </div>
-      <p class="staff-fill__status" data-fill-status role="status"{% if llm_ready %} hidden{% endif %}>{% if not llm_ready %}No AI key is set up on the server.{% endif %}</p>
+      <p class="staff-fill__status" data-fill-status role="status"{% if llm_ready %} hidden{% endif %}>{% if not llm_ready %}No server AI key yet — paste another provider key above to run anyway.{% endif %}</p>
     </div>
   </section>
   {% endif %}
 
 </div>
 {% endblock %}
-{% block scripts %}{% if fill and show == "approved" %}<script src="{% static 'js/staff_aifill.js' %}" defer></script>{% endif %}{% endblock %}
+{% block scripts %}
+{% if fill and show == "approved" %}
+<script src="{% static 'js/llm_provider.js' %}" defer></script>
+<script src="{% static 'js/staff_aifill.js' %}" defer></script>
+{% endif %}
+{% endblock %}
