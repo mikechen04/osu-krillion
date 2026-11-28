@@ -47,10 +47,11 @@
       }
       poolBox.value = data.pool;
       updateCount();
+      const via = data.via ? ` via ${data.via}` : "";
       setStatus(
         data.added
-          ? `Added ${data.added} new answer${data.added === 1 ? "" : "s"} (${data.total} total). Read through them, then save.`
-          : "The AI had nothing new to add."
+          ? `Added ${data.added} new answer${data.added === 1 ? "" : "s"} (${data.total} total)${via}. Read through them, then save.`
+          : `The AI had nothing new to add${via}.`
       );
     } catch (err) {
       setStatus("The AI request failed.");

@@ -69,7 +69,7 @@ def step(target: int, retry_full: bool = False, *, provider: dict | None = None)
     size = len(rows)
     want = min(BATCH, max(5, min(target, MAX_POOL) - size))
     shown = rows if size <= SHOWN else random.sample(rows, SHOWN)
-    suggestions = llm.expand_pool(question.prompt, shown, want=want, extra=provider)
+    suggestions, via = llm.expand_pool_result(question.prompt, shown, want=want, extra=provider)
     if suggestions is None:
         # No answer from the model (busy, or out of quota for this minute). The page waits and tries again.
         return {"state": "retry", "wait": 25, "question": question.prompt, "size": size, **overview(target, retry_full)}
@@ -88,5 +88,6 @@ def step(target: int, retry_full: bool = False, *, provider: dict | None = None)
         "size": len(merged),
         "added": added,
         "used_up": used_up,
+        "via": via,
         **overview(target, retry_full),
     }
